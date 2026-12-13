@@ -10,16 +10,17 @@ from typing import Callable, Optional
 from uuid import uuid4
 
 from .contracts import (
-    Action, ContextBuilder, Failure, FinishCheck, FullContext, Limits, Model, ModelFailure,
+    Action, ContextBuilder, Failure, Feedback, FinishCheck, FullContext, Limits, Model, ModelFailure,
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation,
 )
 from .loops import AgentLoop, ToolLoop
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
 from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
+from .strategies import ExecutionStrategy, Stage, StrategySelection, resolve_strategy
 from .trace import TraceEvent
 
-HARNESS_VERSION = "arcloom@3"
+HARNESS_VERSION = "arcloom@4"
 
 
 def no_retry(failure: Failure, attempt: int) -> bool:
@@ -36,8 +37,8 @@ class RunStopped(Exception):
 class Harness:
     def __init__(
         self,
-        model: Model,
-        tools: tuple[Tool, ...],
+        model: Optional[Model] = None,
+        tools: tuple[Tool, ...] = (),
         *,
         context_builder: Optional[ContextBuilder] = None,
         retry_policy: RetryPolicy = NO_RETRY,
@@ -50,7 +51,16 @@ class Harness:
         extensions: tuple[Extension, ...] = (),
         profile: str = "custom",
         plugins: tuple[PluginSelection, ...] = (),
+        strategy: Optional[StrategySelection] = None,
     ) -> None:
+        if loop is not None and strategy is not None:
+            raise ValueError("Choose either loop or strategy for this run.")
+        if loop is None and strategy is None:
+            if model is None:
+                raise ValueError("The default tool loop requires a model.")
+            loop = ToolLoop()
+        self.loop = loop
+        self.strategy = resolve_strategy(strategy) if strategy is not None else None
         self.model = model
         self.tools = {tool.spec.name: tool for tool in tools}
         if len(self.tools) != len(tools):
@@ -61,7 +71,6 @@ class Harness:
         self.finish_checks = finish_checks
         self.limits = limits
         self.trace = trace
-        self.loop = loop if loop is not None else ToolLoop()
         self.state_store = state_store if state_store is not None else MemoryStore()
         self.executor = executor if executor is not None else LocalExecutor()
         self.extensions = extensions
@@ -71,11 +80,14 @@ class Harness:
     def run(self, task: Task) -> RunResult:
         session = Run(self, task)
         session.emit(
-            "run_started", harness=HARNESS_VERSION, profile=self.profile, model=self.model.name,
+            "run_started", harness=HARNESS_VERSION, profile=self.profile,
+            model=self.model.name if self.model is not None else None,
             context=self.context_builder.name, retry_policy=self.retry_policy.name,
             tools={name: tool.version for name, tool in self.tools.items()},
             finish_checks=[check.name for check in self.finish_checks],
-            loop=self.loop.name, state_store=self.state_store.name, executor=self.executor.name,
+            loop=self.loop.name if self.loop is not None else None,
+            strategy=self.strategy.name if self.strategy is not None else None,
+            state_store=self.state_store.name, executor=self.executor.name,
             extensions=[extension.name for extension in self.extensions],
             plugins=[
                 {"name": plugin.name, "version": plugin.version, "api_version": plugin.api_version,
@@ -84,12 +96,17 @@ class Harness:
             ],
             max_steps=self.limits.steps, max_tool_attempts=self.limits.tool_attempts,
             max_tool_actions=self.limits.tool_actions,
+            max_strategy_steps=self.limits.strategy_steps,
         )
         try:
             with ExitStack() as lifetime:
                 if self.plugins:
                     session._mount_plugins(lifetime)
-                reply = self.loop.run(session)
+                if self.strategy is not None:
+                    reply = session._drive(self.strategy)
+                else:
+                    assert self.loop is not None
+                    reply = self.loop.run(session)
         except RunStopped as stopped:
             return session.finish(str(stopped))
         except Exception as error:
@@ -100,7 +117,7 @@ class Harness:
 
 
 class Run:
-    """Expose bounded operations to a loop without requiring it to assemble services."""
+    """Provide one run's state, budgets and event stream to the chosen driver."""
 
     def __init__(self, harness: Harness, task: Task) -> None:
         self._harness = harness
@@ -111,9 +128,25 @@ class Run:
         self._store = harness.state_store(self.run_id, task)
         self._steps = self._tool_calls = 0
         self._tool_actions = 0
+        self._strategy_steps = 0
         self._components = RunComponents(
             dict(harness.tools), list(harness.extensions), list(harness.finish_checks),
         )
+
+    def _drive(self, strategy: ExecutionStrategy) -> Reply:
+        stage = Stage("start")
+        while self._strategy_steps < self._harness.limits.strategy_steps:
+            self._strategy_steps += 1
+            self.emit("strategy_step", strategy_step=self._strategy_steps, stage=stage.name)
+            outcome = strategy.step(self, stage)
+            if isinstance(outcome, Stage):
+                stage = outcome
+            elif isinstance(outcome, Reply):
+                if self.check_finish(outcome):
+                    return outcome
+            else:
+                raise TypeError("A strategy step must return a Stage or Reply.")
+        raise RunStopped("strategy_step_limit")
 
     def _mount_plugins(self, lifetime: ExitStack) -> None:
         mount_plugins(self._harness.plugins, self._components, lifetime)
@@ -139,25 +172,38 @@ class Run:
     def emit_end(self, status: str) -> None:
         self.emit(
             "run_finished", status=status, steps=self._steps, tool_calls=self._tool_calls,
-            elapsed_ms=elapsed_ms(self._started),
+            strategy_steps=self._strategy_steps, elapsed_ms=elapsed_ms(self._started),
         )
 
     def finish(self, status: str, answer: Optional[str] = None) -> RunResult:
         self.emit_end(status)
-        return RunResult(self.run_id, status, self.state, self._steps, self._tool_calls, answer)
+        return RunResult(
+            self.run_id, status, self.state, self._steps, self._tool_calls, answer,
+            strategy_steps=self._strategy_steps,
+        )
 
-    def decide(self) -> Action:
+    def decide(self, *, feedback: Optional[Feedback] = None, include_tools: bool = True) -> Action:
+        """Ask the model with per-call guidance and optional tool descriptions.
+
+        The strategy still decides whether to execute a returned tool request.
+        """
         harness = self._harness
+        if harness.model is None:
+            raise ValueError("Run.decide requires a model in the profile.")
         if self._steps >= harness.limits.steps:
             raise RunStopped("step_limit")
         self._steps += 1
         step = self._steps
-        specs = tuple(tool.spec for tool in self._components.tools.values())
+        specs = tuple(tool.spec for tool in self._components.tools.values()) if include_tools else ()
         context = harness.context_builder(self.state, specs)
+        if feedback is not None:
+            context = replace(context, history=context.history + (feedback,))
         for extension in self._components.extensions:
             if extension.before_model is not None:
                 context = extension.before_model(context)
                 self.emit("extension_applied", step=step, point="before_model", name=extension.name)
+        if not include_tools and context.tools:
+            context = replace(context, tools=())
         self.emit("context_built", step=step, entries=len(context.history))
         started = perf_counter()
         try:

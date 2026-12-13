@@ -2,11 +2,41 @@
 
 # ArcLoom
 
-ArcLoom 是一个面向工具调用的 Python 运行内核。它为每次执行维护独立的状态、预算和事件，按依赖顺序装配插件，在运行结束时释放资源。需要 Python 3.9 或更高版本，运行时只依赖标准库。
+ArcLoom 是一个支持多种执行策略的 Python 运行内核。每次运行独立维护状态、预算和事件，按依赖顺序装配插件，在运行结束时释放资源。需要 Python 3.9 或更高版本，运行时只依赖标准库。
 
 ## 最小运行
 
-从仓库根目录执行 `python -m pip install .`。以下示例用一个本地工具验证两轮决策。
+从仓库根目录执行 `python -m pip install .`。以下流程用两个普通 Python 步骤完成任务。
+
+```python
+from arcloom import Profile, Stage
+from arcloom.contracts import Reply, Task
+
+
+class Normalize:
+    name = "normalize@1"
+
+    def step(self, session, stage):
+        if stage.name == "start":
+            return Stage("render", session.task.request.strip())
+        return Reply(stage.data.upper())
+
+
+profile = Profile("plain", strategy=Normalize())
+result = profile.build().run(Task("one", "  ready  "))
+assert result.answer == "READY"
+assert (result.strategy_steps, result.steps, result.tool_calls) == (2, 0, 0)
+```
+
+`ExecutionStrategy.step(session, stage)` 从 `Stage("start")` 开始。返回另一个 `Stage` 继续执行，返回 `Reply` 时宿主执行结束检查。检查拒绝后，宿主写入反馈并重跑当前阶段。阶段名进入 Trace，`stage.data` 只在本次运行的阶段间传递。每一步应主动返回控制权。`Limits.strategy_steps` 默认允许 32 次调度，耗尽时返回 `strategy_step_limit`。
+
+用 `session.decide(feedback=..., include_tools=False)` 可以单独向模型发送一次反馈并隐藏本轮的工具描述。`Limits.steps` 和结果里的 `steps` 保持模型请求计数。`session.call_tool` 负责独立的工具动作与重试预算。
+
+也可以通过 Python 包的 `arcloom.strategies` 入口导出带 `name` 和 `step` 的策略实例，调用方用 `Profile("plain", strategy="入口名")` 选择。把可变的任务数据放在阶段中，因为同一个实例可能服务多次运行。
+
+## 默认工具循环
+
+只配置模型和工具时采用 `ToolLoop`。已有 `loop=` 继续使用 `run(session)` 协议，由循环自行组织结束检查，`strategy_steps` 为 0。`loop` 和 `strategy` 同时配置时将报错。
 
 ```python
 from arcloom import Profile
@@ -33,6 +63,6 @@ assert events[-1].run_id == result.run_id
 ## 集成
 
 - `Harness.run(Task)` 返回 `RunResult`。模型和工具通过 [contracts.py](src/arcloom/contracts.py) 交换动作与观察。运行上限和预期失败有明确状态，意外组件异常记录后向调用方传播。
-- 用 [Profile](src/arcloom/profiles.py) 注入模型、工具、存储、执行器、策略和循环。自定义工作流通过 `Run` 计数并发出事件，由调用方选择写入方式。
+- 用 [Profile](src/arcloom/profiles.py) 选择[执行策略](src/arcloom/strategies.py)或[循环](src/arcloom/loops.py)，按需注入模型、工具、存储与执行器。自定义工作流通过 `Run` 计数并发出事件，由调用方选择写入方式。
 - 外部包在 `arcloom.plugins` 导出 [Plugin](src/arcloom/plugins.py) 实例，以带主版本的服务键声明依赖。装配时登记 `on_close` 清理资源。应用可在 `arcloom.profiles` 导出 Profile 或无参工厂。
 - 用 `python -m unittest discover -s tests -v` 检查公共行为。扩展各自在独立仓库构建、安装及测试。

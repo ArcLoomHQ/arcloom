@@ -8,14 +8,15 @@ from .loops import AgentLoop
 from .plugins import PluginSelection
 from .runtime import NO_RETRY, Harness
 from .services import Extension, StateStoreFactory, ToolExecutor
+from .strategies import StrategySelection
 from .trace import TraceEvent
 
 
 @dataclass(frozen=True)
 class Profile:
     name: str
-    model: Model
-    tools: tuple[Tool, ...]
+    model: Optional[Model] = None
+    tools: tuple[Tool, ...] = ()
     loop: Optional[AgentLoop] = None
     context_builder: Optional[ContextBuilder] = None
     state_store: Optional[StateStoreFactory] = None
@@ -25,11 +26,12 @@ class Profile:
     extensions: tuple[Extension, ...] = ()
     limits: Limits = Limits()
     plugins: tuple[PluginSelection, ...] = ()
+    strategy: Optional[StrategySelection] = None
 
     def build(self, trace: Optional[Callable[[TraceEvent], None]] = None) -> Harness:
         return Harness(
             self.model, self.tools, loop=self.loop, context_builder=self.context_builder,
             state_store=self.state_store, executor=self.executor, retry_policy=self.retry_policy,
             finish_checks=self.finish_checks, extensions=self.extensions, limits=self.limits,
-            profile=self.name, trace=trace, plugins=self.plugins,
+            profile=self.name, trace=trace, plugins=self.plugins, strategy=self.strategy,
         )

@@ -148,9 +148,10 @@ class Limits:
     steps: int = 5
     tool_attempts: int = 2
     tool_actions: int = 5
+    strategy_steps: int = 32
 
     def __post_init__(self) -> None:
-        if min(self.steps, self.tool_attempts, self.tool_actions) < 1:
+        if min(self.steps, self.tool_attempts, self.tool_actions, self.strategy_steps) < 1:
             raise ValueError("Run limits must be positive.")
 
 
@@ -162,3 +163,4 @@ class RunResult:
     steps: int
     tool_calls: int
     answer: Optional[str] = None
+    strategy_steps: int = 0
