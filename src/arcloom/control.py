@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from threading import Event
 from time import monotonic
-from typing import Optional
+from typing import Callable, Optional
 
 
 @dataclass(frozen=True)
@@ -75,3 +75,35 @@ class RunControl:
         if self.on_delta is not None:
             self.on_delta(text)
         self.check()
+
+
+@dataclass(frozen=True)
+class Delegation:
+    """Tool implementation bound by Run. The projector controls data returned to the parent."""
+
+    profile: object
+    task: Callable
+    project: Callable
+
+    def __call__(self, arguments, invocation):
+        raise RuntimeError("Delegation requires an active Run")
+
+
+class TreeBudget:
+    """A synchronous run tree owns a single ledger, including retries and restored work."""
+
+    def __init__(self, limits, resume):
+        self.limits = limits
+        self.steps = max(resume.steps, resume.tree_steps) if resume else 0
+        self.tool_calls = max(resume.tool_calls, resume.tree_tool_calls) if resume else 0
+        if limits and (self.steps > limits.steps or self.tool_calls > limits.tool_calls):
+            raise ValueError("Checkpoint exceeds tree budget")
+
+    def check_model(self):
+        if self.limits and self.steps >= self.limits.steps:
+            raise RunStopped("tree_step_limit")
+
+    def charge_tool(self):
+        if self.limits and self.tool_calls >= self.limits.tool_calls:
+            raise RunStopped("tree_tool_limit")
+        self.tool_calls += 1

@@ -15,7 +15,7 @@ from .contracts import (
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation,
 )
-from .control import RunControl, RunStopped, ToolAccess
+from .control import Delegation, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
 from .loops import AgentLoop, ToolLoop
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
 from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
@@ -53,6 +53,7 @@ class Harness:
         strategy: Optional[StrategySelection] = None,
         context_policy: Optional[ContextPolicy] = None,
         access: ToolAccess = ToolAccess(),
+        tree_limits: Optional[TreeLimits] = None,
     ) -> None:
         if loop is not None and strategy is not None:
             raise ValueError("Choose either loop or strategy for this run.")
@@ -62,7 +63,11 @@ class Harness:
             loop = ToolLoop()
         if not isinstance(access, ToolAccess):
             raise TypeError("Expected ToolAccess")
+        if tree_limits is not None and not isinstance(tree_limits, TreeLimits):
+            raise TypeError("Expected TreeLimits")
         self.access = access
+        self.tree_limits = tree_limits
+        self.scope_key = "" if tree_limits is None and access == ToolAccess() else repr((access, tree_limits))
         self.loop = loop
         self.strategy = resolve_strategy(strategy) if strategy is not None else None
         self.model = model
@@ -88,6 +93,7 @@ class Harness:
         on_checkpoint: Optional[Callable[[Checkpoint], None]] = None,
         recover_tool: Optional[ToolRecovery] = None,
         control: Optional[RunControl] = None,
+        _parent=None,
     ) -> RunResult:
         """Run or resume a task, optionally committing each completed strategy step.
 
@@ -102,7 +108,7 @@ class Harness:
             if driver is None and resume.stage != Stage("start"):
                 raise ValueError("A custom loop can only restart at its entry boundary")
             if (resume.state.task != task or resume.profile != self.profile
-                    or resume.strategy != active_name or resume.limits != self.limits):
+                    or resume.scope_key != self.scope_key or resume.strategy != active_name or resume.limits != self.limits):
                 raise ValueError("Incompatible checkpoint")
             if resume.stage.wait_for and (event or {}).get("kind") != resume.stage.wait_for:
                 raise ValueError("Event does not match the waiting stage")
@@ -110,7 +116,7 @@ class Harness:
             raise ValueError("Tool recovery requires a checkpoint")
         session = Run(
             self, task, resume=resume, event=event, on_checkpoint=on_checkpoint,
-            recover_tool=recover_tool, control=control,
+            recover_tool=recover_tool, control=control, _parent=_parent,
         )
         session.emit(
             "run_started", harness=HARNESS_VERSION, profile=self.profile,
@@ -129,6 +135,8 @@ class Harness:
                 for plugin in self.plugins
             ],
             tool_allow=self.access.allow, tool_deny=self.access.deny,
+            parent_run_id=_parent.run_id if _parent is not None else None,
+            tree_limits=vars(self.tree_limits).copy() if self.tree_limits else None,
             max_steps=self.limits.steps, max_tool_attempts=self.limits.tool_attempts,
             max_tool_actions=self.limits.tool_actions,
             max_strategy_steps=self.limits.strategy_steps,
@@ -166,6 +174,7 @@ class Run:
         on_checkpoint: Optional[Callable[[Checkpoint], None]] = None,
         recover_tool: Optional[ToolRecovery] = None,
         control: Optional[RunControl] = None,
+        _parent=None,
     ) -> None:
         self.control = control if control is not None else RunControl()
         self._harness = harness
@@ -175,6 +184,8 @@ class Run:
         self._on_checkpoint = on_checkpoint
         self._recover_tool = recover_tool
         self._waiting: Optional[Checkpoint] = None
+        self._parent = _parent
+        self._tree = _parent._tree if _parent is not None else TreeBudget(harness.tree_limits, resume)
         self._sequence = 0
         self._started = perf_counter()
         self._store = harness.state_store(self.run_id, task)
@@ -197,6 +208,7 @@ class Run:
         return Checkpoint(
             self.run_id, self._harness.profile, driver, self.state, stage,
             self._harness.limits, self._steps, self._tool_calls, self._tool_actions, self._strategy_steps,
+            scope_key=self._harness.scope_key, tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
         )
 
     def _drive(self, strategy: ExecutionStrategy, resume: Optional[Checkpoint]) -> Reply:
@@ -277,10 +289,12 @@ class Run:
 
     def emit(self, kind: str, **details: object) -> None:
         if self._harness.trace is not None:
-            if self._on_checkpoint is not None:
+            root = self._parent or self
+            if root._on_checkpoint is not None:
                 details["usage"] = dict(
-                    steps=self._steps, tool_calls=self._tool_calls,
-                    tool_actions=self._tool_actions, strategy_steps=self._strategy_steps,
+                    steps=root._steps, tool_calls=root._tool_calls,
+                    tool_actions=root._tool_actions, strategy_steps=root._strategy_steps,
+                    tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
                 )
             if self._path or kind == "strategy_step":
                 details["path"] = list(self._path)
@@ -294,6 +308,7 @@ class Run:
         self.emit(
             "run_finished", status=status, steps=self._steps, tool_calls=self._tool_calls,
             strategy_steps=self._strategy_steps, elapsed_ms=elapsed_ms(self._started),
+            tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
         )
 
     def finish(self, status: str, answer: Optional[str] = None) -> RunResult:
@@ -301,6 +316,7 @@ class Run:
         return RunResult(
             self.run_id, status, self.state, self._steps, self._tool_calls, answer,
             strategy_steps=self._strategy_steps, checkpoint=self._waiting,
+            tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
         )
 
     def decide(self, *, feedback: Optional[Feedback] = None, include_tools: bool = True) -> Action:
@@ -335,8 +351,7 @@ class Run:
         if self._steps >= harness.limits.steps:
             raise RunStopped("step_limit")
         step = self._steps + 1
-        if harness.context_policy is None:
-            self._steps = step
+        self._tree.check_model()
         specs = harness.access.visible(tool.spec for tool in self._components.tools.values()) if include_tools else ()
         context = harness.context_builder(self.state, specs)
         if feedback is not None:
@@ -358,7 +373,9 @@ class Run:
             if visible != context.tools:
                 context = replace(context, tools=visible)
             context_info["budget"] = dict(plan.report)
-            self._steps = step
+        self.control.check()
+        self._tree.steps += 1
+        self._steps = step
         if context.messages or context.references:
             context_info.update(messages=len(context.messages), references=len(context.references))
         self.emit("context_built", model=model.name, step=step, entries=len(context.history), **context_info)
@@ -389,6 +406,19 @@ class Run:
             self.emit("model_failed", step=step, code="invalid_action")
             raise RunStopped("model_error")
         return action
+
+    def delegate(self, profile, task: Task) -> RunResult:
+        """Run one synchronous child with independent state and an explicit tool scope."""
+        self.control.check()
+        if self._parent is not None:
+            raise ToolFailure("delegation_depth")
+        if self._harness.tree_limits is None or profile.access.allow is None:
+            raise ToolFailure("delegation_scope_required")
+        self.emit("child_started", profile=profile.name)
+        child = profile.build(self._harness.trace).run(task, control=self.control, _parent=self)
+        self.emit("child_finished", child_run_id=child.run_id, status=child.status,
+                  steps=child.steps, tool_calls=child.tool_calls)
+        return child
 
     def _charge_action(self) -> None:
         if self._tool_actions >= self._harness.limits.tool_actions:
@@ -437,10 +467,21 @@ class Run:
                 return Observation(call.name, result=dict(result))
             self._charge_action()
 
+        if isinstance(tool.execute, Delegation):
+            delegate = tool.execute
+
+            def dispatch(arguments, invocation):
+                child = self.delegate(delegate.profile, delegate.task(arguments, invocation))
+                if child.status in ("cancelled", "timeout"):
+                    raise RunStopped(child.status)
+                return delegate.project(child)
+
+            tool = replace(tool, execute=dispatch)
         for attempt in range(1, harness.limits.tool_attempts + 1):
             self.control.check()
             started = perf_counter()
             invocation = ToolInvocation(self.run_id, step, attempt)
+            self._tree.charge_tool()
             self._tool_calls += 1
             self.emit("tool_started", step=step, tool=call.name, attempt=attempt, fields=sorted(call.arguments))
             try:

@@ -90,3 +90,11 @@ assert events[-1].run_id == result.run_id
 - 用 [Profile](src/arcloom/profiles.py) 选择[执行策略](src/arcloom/strategies.py)或[循环](src/arcloom/loops.py)，按需注入模型、工具、存储与执行器。自定义工作流通过 `Run` 计数并发出事件，由调用方选择写入方式。
 - 外部包在 `arcloom.plugins` 导出 [Plugin](src/arcloom/plugins.py) 实例，以带主版本的服务键声明依赖。装配时登记 `on_close` 清理资源。应用可在 `arcloom.profiles` 导出 Profile 或无参工厂。
 - 用 `python -m unittest discover -s tests -v` 检查公共行为。扩展各自在独立仓库构建、安装及测试。
+
+## 执行边界（0.1.6）
+
+- `Profile(access=ToolAccess(allow=["lookup"], deny=[]), ...)` 只暴露允许的工具。省略 allow 表示继承，空列表全部拒绝，deny 优先。调用前最后一个钩子完成后再次核对实际工具名。禁止的工具返回 tool_forbidden，未注册的名称仍是 unknown_tool。可信插件仍在同一解释器中运行。
+- `host.run(task, control=RunControl(timeout=10, on_delta=callback))` 在边界检查取消和期限。可以从别的线程调用 control.cancel()。回调收到未经验证的原始模型内容，Trace 不写入片段。同步阻塞函数需要自行配置超时。异步入口见 [arcloom-async](https://github.com/ArcLoomHQ/arcloom-async)。
+- 模型可提供 candidates(task) 和 retryable(error)。每次切换都重新执行上下文准备，按实际选择的渲染器核算，分别消耗模型步数。见 [arcloom-router](https://github.com/ArcLoomHQ/arcloom-router)。
+- `Run.step_child` 推进一步策略，沿用本次运行。`Run.delegate(child_profile, task)` 创建独立运行。也可把 `Delegation(profile, make_task, project)` 用作工具处理器。make_task 接收参数和调用记录，project 将子结果裁成必要证据。只支持一层同步委派，父配置需显式 TreeLimits，子配置需显式 allow。由父调用方决定授权边界，新运行使用独立的状态和局部 Limits，整棵树共用控制信号和 TreeLimits。实际重试也扣工具总额。辅助摘要等域外调用另计。
+- Trace 通过 run_started.parent_run_id 和 child_finished.child_run_id 关联。步骤和调用次数仍按本次运行统计，根结果的 tree_steps 和 tree_tool_calls 记录任务树累计用量。检查点新增两个累计值和 scope_key，旧检查点使用缺省权限和原有计数。权限和树额度变化时拒绝恢复。完整示例见 [馆藏包](https://github.com/ArcLoomHQ/arcloom-library)。

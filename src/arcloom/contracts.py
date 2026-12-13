@@ -213,9 +213,12 @@ class Checkpoint:
     tool_calls: int
     tool_actions: int
     strategy_steps: int
+    scope_key: str = ""
+    tree_steps: int = 0
+    tree_tool_calls: int = 0
 
     def __post_init__(self) -> None:
-        counts = (self.steps, self.tool_calls, self.tool_actions, self.strategy_steps)
+        counts = (self.steps, self.tool_calls, self.tool_actions, self.strategy_steps, self.tree_steps, self.tree_tool_calls)
         if any(type(value) is not int or value < 0 for value in counts):
             raise ValueError("Invalid checkpoint counters")
         if (self.steps > self.limits.steps or self.tool_actions > self.limits.tool_actions
@@ -234,3 +237,5 @@ class RunResult:
     answer: Optional[str] = None
     strategy_steps: int = 0
     checkpoint: Optional[Checkpoint] = None
+    tree_steps: int = 0
+    tree_tool_calls: int = 0
