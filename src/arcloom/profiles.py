@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from .contracts import ContextBuilder, FinishCheck, Limits, Model, RetryPolicy, Tool
+from .contracts import ContextBuilder, ContextPolicy, FinishCheck, Limits, Model, RetryPolicy, Tool
 from .loops import AgentLoop
 from .plugins import PluginSelection
 from .runtime import NO_RETRY, Harness
@@ -27,6 +27,7 @@ class Profile:
     limits: Limits = Limits()
     plugins: tuple[PluginSelection, ...] = ()
     strategy: Optional[StrategySelection] = None
+    context_policy: Optional[ContextPolicy] = None
 
     def build(self, trace: Optional[Callable[[TraceEvent], None]] = None) -> Harness:
         return Harness(
@@ -34,4 +35,5 @@ class Profile:
             state_store=self.state_store, executor=self.executor, retry_policy=self.retry_policy,
             finish_checks=self.finish_checks, extensions=self.extensions, limits=self.limits,
             profile=self.name, trace=trace, plugins=self.plugins, strategy=self.strategy,
+            context_policy=self.context_policy,
         )

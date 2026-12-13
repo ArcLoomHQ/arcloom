@@ -126,12 +126,38 @@ class Context:
     tools: tuple[ToolSpec, ...]
     messages: tuple[Message, ...] = ()
     references: Mapping[str, object] = field(default_factory=dict)
+    max_output_tokens: Optional[int] = None
 
 
 class Model(Protocol):
     name: str
 
     def decide(self, context: Context) -> Decision:
+        ...
+
+
+@dataclass(frozen=True)
+class ContextPlan:
+    """A per-call model view plus aggregate, trace-safe accounting."""
+
+    context: Context
+    report: Mapping[str, object]
+
+
+class ContextOverflow(Exception):
+    """Stop before dispatch when the required input cannot fit."""
+
+    def __init__(self, report: Mapping[str, object]):
+        super().__init__("context_limit")
+        self.report = report
+
+
+class ContextPolicy(Protocol):
+    """Finalize a model view after all contributions, without mutating run state."""
+
+    name: str
+
+    def prepare(self, context: Context, *, model: Model, run_id: str) -> ContextPlan:
         ...
 
 

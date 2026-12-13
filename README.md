@@ -82,6 +82,8 @@ assert events[-1].run_id == result.run_id
 
 ## 集成
 
+`Profile(context_policy=...)` 可在所有 `before_model` 钩子完成之后为当前调用生成 `ContextPlan`。`prepare(context, model=..., run_id=...)` 返回最终视图和可记录的统计，原始状态交给运行时保存。`ContextOverflow` 会产生 `context_rejected`，运行状态为 `context_limit`，此次模型调用计数为 0。`context_built.details.budget` 为本地计算，`model_decided` 保留模型提供的实际用量。
+
 `Context.messages` 接受历史轮次中的 `Message("user", text)` 和 `Message("assistant", text)`。`Context.references` 可携带结构化的摘要、偏好或固定版本引用。两者默认为空，当前任务的工具观察与纠正反馈仍在 `history`。应用可用 `before_model` 传入这些数据，`context_built` 只记录数量。
 
 - `Harness.run(Task)` 返回 `RunResult`。模型和工具通过 [contracts.py](src/arcloom/contracts.py) 交换动作与观察。运行上限和预期失败有明确状态，意外组件异常记录后向调用方传播。

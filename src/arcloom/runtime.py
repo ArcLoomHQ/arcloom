@@ -10,7 +10,8 @@ from typing import Callable, Mapping, Optional, Union
 from uuid import uuid4
 
 from .contracts import (
-    Action, Checkpoint, ContextBuilder, Failure, Feedback, FinishCheck, FullContext, HistoryEntry, Limits, Model, ModelFailure,
+    Action, Checkpoint, ContextBuilder, ContextOverflow, ContextPolicy, Failure, Feedback, FinishCheck,
+    FullContext, HistoryEntry, Limits, Model, ModelFailure,
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation,
 )
@@ -20,7 +21,7 @@ from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, 
 from .strategies import ExecutionStrategy, Stage, StrategySelection, resolve_strategy
 from .trace import TraceEvent
 
-HARNESS_VERSION = "arcloom@6"
+HARNESS_VERSION = "arcloom@7"
 ToolRecovery = Callable[[Tool, Mapping[str, object]], Optional[Mapping[str, object]]]
 
 
@@ -53,6 +54,7 @@ class Harness:
         profile: str = "custom",
         plugins: tuple[PluginSelection, ...] = (),
         strategy: Optional[StrategySelection] = None,
+        context_policy: Optional[ContextPolicy] = None,
     ) -> None:
         if loop is not None and strategy is not None:
             raise ValueError("Choose either loop or strategy for this run.")
@@ -68,6 +70,7 @@ class Harness:
             raise ValueError("Tool names must be unique within a harness.")
         self.specs = tuple(tool.spec for tool in tools)
         self.context_builder = context_builder if context_builder is not None else FullContext()
+        self.context_policy = context_policy
         self.retry_policy = retry_policy
         self.finish_checks = finish_checks
         self.limits = limits
@@ -111,6 +114,7 @@ class Harness:
             "run_started", harness=HARNESS_VERSION, profile=self.profile,
             model=self.model.name if self.model is not None else None,
             context=self.context_builder.name, retry_policy=self.retry_policy.name,
+            context_policy=self.context_policy.name if self.context_policy is not None else None,
             tools={name: tool.version for name, tool in self.tools.items()},
             finish_checks=[check.name for check in self.finish_checks],
             loop=self.loop.name if driver is None else None,
@@ -299,8 +303,9 @@ class Run:
             raise ValueError("Run.decide requires a model in the profile.")
         if self._steps >= harness.limits.steps:
             raise RunStopped("step_limit")
-        self._steps += 1
-        step = self._steps
+        step = self._steps + 1
+        if harness.context_policy is None:
+            self._steps = step
         specs = tuple(tool.spec for tool in self._components.tools.values()) if include_tools else ()
         context = harness.context_builder(self.state, specs)
         if feedback is not None:
@@ -312,8 +317,19 @@ class Run:
         if not include_tools and context.tools:
             context = replace(context, tools=())
         context_info = {}
+        if harness.context_policy is not None:
+            try:
+                plan = harness.context_policy.prepare(context, model=harness.model, run_id=self.run_id)
+            except ContextOverflow as error:
+                self.emit("context_rejected", step=step, budget=dict(error.report))
+                raise RunStopped("context_limit") from error
+            context = plan.context
+            if not include_tools and context.tools:
+                context = replace(context, tools=())
+            context_info["budget"] = dict(plan.report)
+            self._steps = step
         if context.messages or context.references:
-            context_info = {"messages": len(context.messages), "references": len(context.references)}
+            context_info.update(messages=len(context.messages), references=len(context.references))
         self.emit("context_built", step=step, entries=len(context.history), **context_info)
         started = perf_counter()
         try:
