@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from .contracts import ContextBuilder, FinishCheck, Limits, Model, RetryPolicy, Tool
 from .loops import AgentLoop
+from .plugins import PluginSelection
 from .runtime import NO_RETRY, Harness
 from .services import Extension, StateStoreFactory, ToolExecutor
 from .trace import TraceEvent
@@ -23,11 +24,12 @@ class Profile:
     finish_checks: tuple[FinishCheck, ...] = ()
     extensions: tuple[Extension, ...] = ()
     limits: Limits = Limits()
+    plugins: tuple[PluginSelection, ...] = ()
 
     def build(self, trace: Optional[Callable[[TraceEvent], None]] = None) -> Harness:
         return Harness(
             self.model, self.tools, loop=self.loop, context_builder=self.context_builder,
             state_store=self.state_store, executor=self.executor, retry_policy=self.retry_policy,
             finish_checks=self.finish_checks, extensions=self.extensions, limits=self.limits,
-            profile=self.name, trace=trace,
+            profile=self.name, trace=trace, plugins=self.plugins,
         )

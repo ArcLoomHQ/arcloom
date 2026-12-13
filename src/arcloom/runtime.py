@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
 from time import perf_counter
@@ -14,10 +15,11 @@ from .contracts import (
     ToolInvocation,
 )
 from .loops import AgentLoop, ToolLoop
+from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
 from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
 from .trace import TraceEvent
 
-HARNESS_VERSION = "arcloom@2"
+HARNESS_VERSION = "arcloom@3"
 
 
 def no_retry(failure: Failure, attempt: int) -> bool:
@@ -47,6 +49,7 @@ class Harness:
         executor: Optional[ToolExecutor] = None,
         extensions: tuple[Extension, ...] = (),
         profile: str = "custom",
+        plugins: tuple[PluginSelection, ...] = (),
     ) -> None:
         self.model = model
         self.tools = {tool.spec.name: tool for tool in tools}
@@ -63,6 +66,7 @@ class Harness:
         self.executor = executor if executor is not None else LocalExecutor()
         self.extensions = extensions
         self.profile = profile
+        self.plugins = resolve_plugins(plugins)
 
     def run(self, task: Task) -> RunResult:
         session = Run(self, task)
@@ -73,11 +77,19 @@ class Harness:
             finish_checks=[check.name for check in self.finish_checks],
             loop=self.loop.name, state_store=self.state_store.name, executor=self.executor.name,
             extensions=[extension.name for extension in self.extensions],
+            plugins=[
+                {"name": plugin.name, "version": plugin.version, "api_version": plugin.api_version,
+                 "provides": list(plugin.provides), "requires": list(plugin.requires)}
+                for plugin in self.plugins
+            ],
             max_steps=self.limits.steps, max_tool_attempts=self.limits.tool_attempts,
             max_tool_actions=self.limits.tool_actions,
         )
         try:
-            reply = self.loop.run(session)
+            with ExitStack() as lifetime:
+                if self.plugins:
+                    session._mount_plugins(lifetime)
+                reply = self.loop.run(session)
         except RunStopped as stopped:
             return session.finish(str(stopped))
         except Exception as error:
@@ -99,6 +111,18 @@ class Run:
         self._store = harness.state_store(self.run_id, task)
         self._steps = self._tool_calls = 0
         self._tool_actions = 0
+        self._components = RunComponents(
+            dict(harness.tools), list(harness.extensions), list(harness.finish_checks),
+        )
+
+    def _mount_plugins(self, lifetime: ExitStack) -> None:
+        mount_plugins(self._harness.plugins, self._components, lifetime)
+        self.emit(
+            "plugins_ready",
+            tools={name: tool.version for name, tool in self._components.tools.items()},
+            extensions=[extension.name for extension in self._components.extensions],
+            finish_checks=[check.name for check in self._components.finish_checks],
+        )
 
     @property
     def state(self) -> State:
@@ -128,8 +152,9 @@ class Run:
             raise RunStopped("step_limit")
         self._steps += 1
         step = self._steps
-        context = harness.context_builder(self.state, harness.specs)
-        for extension in harness.extensions:
+        specs = tuple(tool.spec for tool in self._components.tools.values())
+        context = harness.context_builder(self.state, specs)
+        for extension in self._components.extensions:
             if extension.before_model is not None:
                 context = extension.before_model(context)
                 self.emit("extension_applied", step=step, point="before_model", name=extension.name)
@@ -140,7 +165,7 @@ class Run:
         except ModelFailure as error:
             self.emit("model_failed", step=step, code=str(error), elapsed_ms=elapsed_ms(started))
             raise RunStopped("model_error") from error
-        for extension in harness.extensions:
+        for extension in self._components.extensions:
             if extension.after_model is not None:
                 decision = extension.after_model(decision)
                 self.emit("extension_applied", step=step, point="after_model", name=extension.name)
@@ -161,7 +186,7 @@ class Run:
             raise RunStopped("tool_limit")
         self._tool_actions += 1
         observation = self._execute_tool(call)
-        for extension in self._harness.extensions:
+        for extension in self._components.extensions:
             if extension.after_tool is not None:
                 observation = extension.after_tool(observation)
                 self.emit("extension_applied", step=self._steps, point="after_tool", name=extension.name)
@@ -173,7 +198,7 @@ class Run:
     def _execute_tool(self, call: ToolCall) -> Observation:
         harness = self._harness
         step = self._steps
-        for extension in harness.extensions:
+        for extension in self._components.extensions:
             if extension.before_tool is not None:
                 outcome = extension.before_tool(call)
                 self.emit("extension_applied", step=step, point="before_tool", name=extension.name)
@@ -181,7 +206,7 @@ class Run:
                     self.emit("tool_rejected", step=step, tool=call.name, code=outcome.code)
                     return Observation(call.name, failure=outcome)
                 call = outcome
-        tool = harness.tools.get(call.name)
+        tool = self._components.tools.get(call.name)
         if tool is None:
             self.emit("tool_rejected", step=step, tool=call.name, code="unknown_tool")
             return Observation(call.name, failure=Failure("unknown_tool"))
@@ -215,7 +240,7 @@ class Run:
 
     def check_finish(self, reply: Reply) -> bool:
         state = self.state
-        for check in self._harness.finish_checks:
+        for check in self._components.finish_checks:
             feedback = check.check(state, reply)
             self.emit("finish_checked", step=self._steps, check=check.name, accepted=feedback is None)
             if feedback is not None:
