@@ -147,10 +147,11 @@ class FinishCheck:
 class Limits:
     steps: int = 5
     tool_attempts: int = 2
+    tool_actions: int = 5
 
     def __post_init__(self) -> None:
-        if self.steps < 1 or self.tool_attempts < 1:
-            raise ValueError("Step and tool-attempt limits must be positive.")
+        if min(self.steps, self.tool_attempts, self.tool_actions) < 1:
+            raise ValueError("Run limits must be positive.")
 
 
 @dataclass(frozen=True)

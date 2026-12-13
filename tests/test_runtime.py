@@ -42,3 +42,14 @@ class RunTests(unittest.TestCase):
         self.assertEqual(events[0].kind, "run_started")
         self.assertEqual(events[-1].kind, "run_finished")
         self.assertEqual(events[-1].details["tool_calls"], 1)
+
+    def test_direct_tool_dispatch_counts_no_model_turns(self):
+        class DirectLoop:
+            name = "direct"
+
+            def run(self, session):
+                entry = session.call_tool(ToolCall("echo", {}))
+                return Reply(entry.result["value"])
+
+        result = Harness(EchoModel(), (self.tool,), loop=DirectLoop()).run(self.task)
+        self.assertEqual((result.steps, result.tool_calls, result.answer), (0, 1, "ok"))
