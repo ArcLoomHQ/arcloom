@@ -1,0 +1,35 @@
+import unittest
+
+from arcloom import Harness
+from arcloom.contracts import Decision, Limits, Reply, Task, Tool, ToolCall, ToolSpec
+
+
+class EchoModel:
+    name = "echo"
+
+    def decide(self, context):
+        if not context.history:
+            return Decision(ToolCall("echo", {}))
+        return Decision(Reply(context.history[-1].result["value"]))
+
+
+class RunTests(unittest.TestCase):
+    def setUp(self):
+        self.task = Task("sample", "Echo")
+        self.tool = Tool(ToolSpec("echo", "Echo", ()), "1", lambda args, invocation: {"value": "ok"})
+
+    def test_new_run_starts_with_fresh_history(self):
+        harness = Harness(EchoModel(), (self.tool,))
+        first = harness.run(self.task)
+        second = harness.run(self.task)
+        self.assertNotEqual(first.run_id, second.run_id)
+        for result in (first, second):
+            self.assertEqual((result.status, result.steps, result.tool_calls), ("completed", 2, 1))
+            self.assertEqual(result.answer, "ok")
+            self.assertEqual(len(result.state.history), 1)
+
+    def test_step_limit_preserves_observation(self):
+        result = Harness(EchoModel(), (self.tool,), limits=Limits(steps=1)).run(self.task)
+        self.assertEqual(result.status, "step_limit")
+        self.assertIsNone(result.answer)
+        self.assertEqual(result.state.history[0].result["value"], "ok")
