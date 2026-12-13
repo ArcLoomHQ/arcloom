@@ -80,3 +80,13 @@ class CheckpointTests(unittest.TestCase):
         result = host.run(self.task, resume=checkpoints[-1])
         self.assertEqual((result.answer, result.steps, result.tool_calls), ("ok", 2, 1))
         self.assertEqual(len(self.calls), 1)
+
+    def test_confirmed_tool_result_does_not_charge_twice(self):
+        host = self.profile.build()
+        points = []
+        host.run(self.task, on_checkpoint=points.append)
+        interrupted = replace(points[0], tool_actions=1, tool_calls=1)
+        result = host.run(self.task, resume=interrupted, recover_tool=lambda tool, args: {"ok": True})
+        self.assertEqual((result.tool_calls, result.checkpoint.tool_actions), (1, 1))
+        self.assertEqual(len(result.state.history), 1)
+        self.assertEqual(len(self.calls), 1)

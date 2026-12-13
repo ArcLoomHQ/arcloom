@@ -21,6 +21,7 @@ from .strategies import ExecutionStrategy, Stage, StrategySelection, resolve_str
 from .trace import TraceEvent
 
 HARNESS_VERSION = "arcloom@6"
+ToolRecovery = Callable[[Tool, Mapping[str, object]], Optional[Mapping[str, object]]]
 
 
 def no_retry(failure: Failure, attempt: int) -> bool:
@@ -81,6 +82,7 @@ class Harness:
         self, task: Task, *, resume: Optional[Checkpoint] = None,
         event: Optional[Mapping[str, object]] = None,
         on_checkpoint: Optional[Callable[[Checkpoint], None]] = None,
+        recover_tool: Optional[ToolRecovery] = None,
     ) -> RunResult:
         """Run or resume a task, optionally committing each completed strategy step.
 
@@ -98,7 +100,12 @@ class Harness:
                 raise ValueError("Incompatible checkpoint")
             if resume.stage.wait_for and (event or {}).get("kind") != resume.stage.wait_for:
                 raise ValueError("Event does not match the waiting stage")
-        session = Run(self, task, resume=resume, event=event, on_checkpoint=on_checkpoint)
+        if recover_tool is not None and resume is None:
+            raise ValueError("Tool recovery requires a checkpoint")
+        session = Run(
+            self, task, resume=resume, event=event, on_checkpoint=on_checkpoint,
+            recover_tool=recover_tool,
+        )
         session.emit(
             "run_started", harness=HARNESS_VERSION, profile=self.profile,
             model=self.model.name if self.model is not None else None,
@@ -145,12 +152,14 @@ class Run:
         self, harness: Harness, task: Task, *, resume: Optional[Checkpoint] = None,
         event: Optional[Mapping[str, object]] = None,
         on_checkpoint: Optional[Callable[[Checkpoint], None]] = None,
+        recover_tool: Optional[ToolRecovery] = None,
     ) -> None:
         self._harness = harness
         self.run_id = uuid4().hex
         self.task = task
         self.event = event
         self._on_checkpoint = on_checkpoint
+        self._recover_tool = recover_tool
         self._waiting: Optional[Checkpoint] = None
         self._sequence = 0
         self._started = perf_counter()
@@ -319,10 +328,14 @@ class Run:
             raise RunStopped("model_error")
         return action
 
-    def call_tool(self, call: ToolCall) -> Observation:
+    def _charge_action(self) -> None:
         if self._tool_actions >= self._harness.limits.tool_actions:
             raise RunStopped("tool_limit")
         self._tool_actions += 1
+
+    def call_tool(self, call: ToolCall) -> Observation:
+        if self._recover_tool is None:
+            self._charge_action()
         observation = self._execute_tool(call)
         for extension in self._components.extensions:
             if extension.after_tool is not None:
@@ -330,6 +343,12 @@ class Run:
                 self.emit("extension_applied", step=self._steps, point="after_tool", name=extension.name)
         self._append_history(observation)
         return observation
+
+    def _reject(self, call: ToolCall, failure: Failure) -> Observation:
+        if self._recover_tool is not None:
+            self._charge_action()
+        self.emit("tool_rejected", step=self._steps, tool=call.name, code=failure.code)
+        return Observation(call.name, failure=failure)
 
     def _execute_tool(self, call: ToolCall) -> Observation:
         harness = self._harness
@@ -339,16 +358,19 @@ class Run:
                 outcome = extension.before_tool(call)
                 self.emit("extension_applied", step=step, point="before_tool", name=extension.name)
                 if isinstance(outcome, Failure):
-                    self.emit("tool_rejected", step=step, tool=call.name, code=outcome.code)
-                    return Observation(call.name, failure=outcome)
+                    return self._reject(call, outcome)
                 call = outcome
         tool = self._components.tools.get(call.name)
         if tool is None:
-            self.emit("tool_rejected", step=step, tool=call.name, code="unknown_tool")
-            return Observation(call.name, failure=Failure("unknown_tool"))
+            return self._reject(call, Failure("unknown_tool"))
         if not valid_arguments(tool, call):
-            self.emit("tool_rejected", step=step, tool=call.name, code="invalid_arguments")
-            return Observation(call.name, failure=Failure("invalid_arguments"))
+            return self._reject(call, Failure("invalid_arguments"))
+        if self._recover_tool is not None:
+            result = self._recover_tool(tool, dict(call.arguments))
+            if result is not None:
+                self.emit("tool_recovered", step=step, tool=call.name, fields=sorted(result))
+                return Observation(call.name, result=dict(result))
+            self._charge_action()
 
         for attempt in range(1, harness.limits.tool_attempts + 1):
             started = perf_counter()

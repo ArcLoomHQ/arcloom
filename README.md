@@ -52,6 +52,8 @@ assert (result.strategy_steps, result.steps, result.tool_calls) == (2, 0, 0)
 
 可恢复驱动包括 `strategy=` 和内置 `ToolLoop` 的分步形式。提供检查点回调后，Trace 事件的 `details.usage` 带累计用量，便于宿主在调用前持久化预算。普通调用沿用原有的执行路径。持久化边界是完整步骤，步骤内部的 Python 调用栈和连接由应用重建。
 
+恢复时可以提供 `recover_tool(tool, arguments)`。该回调在工具钩子和参数检查通过后查询已确认的操作结果。返回历史结果会记录 `tool_recovered`，保留已扣额度并继续写入观察。返回 `None` 才按新动作扣费。应用应同时校验操作标识、工具版本和参数。
+
 ## 默认工具循环
 
 只配置模型和工具时采用 `ToolLoop`。已有 `loop=` 继续使用 `run(session)` 协议，由循环自行组织结束检查，`strategy_steps` 为 0。`loop` 和 `strategy` 同时配置时将报错。也可从 `arcloom.loops` 导入 `ToolLoop`，将 `ToolLoop()` 作为普通的分步策略参与组合。
