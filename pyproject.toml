@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arcloom"
-version = "0.1.2"
+version = "0.1.3"
 description = "Composable Python runtime for bounded workflows, model decisions and plugin services."
 readme = "README.md"
 requires-python = ">=3.9"

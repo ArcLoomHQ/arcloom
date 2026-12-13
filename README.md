@@ -44,6 +44,14 @@ assert (result.strategy_steps, result.steps, result.tool_calls) == (2, 0, 0)
 
 `slot` 是可记录的位置标识。Trace 用 `path` 标明嵌套位置，`strategy_step` 记录策略版本和阶段名。子步骤同步执行，同一个 `Run` 由一个调用栈使用。共享的插件对象和外部资源仍由调用方管理访问范围。
 
+## 等待和恢复
+
+策略可返回 `Stage("confirm", data, wait_for="approved")`。宿主在调度该阶段前释放本轮资源，返回 `status="waiting"` 和 `result.checkpoint`。调用 `host.run(task, resume=result.checkpoint, event={"kind": "approved"})` 后，当前策略从 `confirm` 继续，通过 `session.event` 读取输入。新的运行 ID 由 `run_resumed.previous_run_id` 关联，历史和累计预算延续。
+
+`host.run(task, on_checkpoint=save)` 在初次调度、每个顶层阶段边界和结束检查拒绝后，把 `Checkpoint` 交给同步保存函数。保存失败时异常向调用方传播。检查点包含原始任务、历史、下一阶段和已消费的额度。恢复时校验任务、配置名、策略名、预算上限与等待种类。应用负责来源校验、业务版本、存储、去重和副作用幂等。`ToolInvocation.operation_id` 可由外部执行器填入稳定的业务操作键。
+
+可恢复驱动包括 `strategy=` 和内置 `ToolLoop` 的分步形式。提供检查点回调后，Trace 事件的 `details.usage` 带累计用量，便于宿主在调用前持久化预算。普通调用沿用原有的执行路径。持久化边界是完整步骤，步骤内部的 Python 调用栈和连接由应用重建。
+
 ## 默认工具循环
 
 只配置模型和工具时采用 `ToolLoop`。已有 `loop=` 继续使用 `run(session)` 协议，由循环自行组织结束检查，`strategy_steps` 为 0。`loop` 和 `strategy` 同时配置时将报错。也可从 `arcloom.loops` 导入 `ToolLoop`，将 `ToolLoop()` 作为普通的分步策略参与组合。

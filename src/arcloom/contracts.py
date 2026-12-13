@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Literal, Mapping, Optional, Protocol, Union
+from typing import TYPE_CHECKING, Callable, Literal, Mapping, Optional, Protocol, Union
+
+if TYPE_CHECKING:
+    from .strategies import Stage
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,7 @@ class ToolInvocation:
     run_id: str
     step: int
     attempt: int
+    operation_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +160,31 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class Checkpoint:
+    """A completed boundary between two top-level strategy steps."""
+
+    run_id: str
+    profile: str
+    strategy: str
+    state: State
+    stage: Stage
+    limits: Limits
+    steps: int
+    tool_calls: int
+    tool_actions: int
+    strategy_steps: int
+
+    def __post_init__(self) -> None:
+        counts = (self.steps, self.tool_calls, self.tool_actions, self.strategy_steps)
+        if any(type(value) is not int or value < 0 for value in counts):
+            raise ValueError("Invalid checkpoint counters")
+        if (self.steps > self.limits.steps or self.tool_actions > self.limits.tool_actions
+                or self.strategy_steps > self.limits.strategy_steps
+                or self.tool_calls > self.tool_actions * self.limits.tool_attempts):
+            raise ValueError("Checkpoint exceeds configured limits")
+
+
+@dataclass(frozen=True)
 class RunResult:
     run_id: str
     status: str
@@ -164,3 +193,4 @@ class RunResult:
     tool_calls: int
     answer: Optional[str] = None
     strategy_steps: int = 0
+    checkpoint: Optional[Checkpoint] = None

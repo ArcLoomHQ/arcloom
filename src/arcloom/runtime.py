@@ -6,11 +6,11 @@ from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
 from time import perf_counter
-from typing import Callable, Optional, Union
+from typing import Callable, Mapping, Optional, Union
 from uuid import uuid4
 
 from .contracts import (
-    Action, ContextBuilder, Failure, Feedback, FinishCheck, FullContext, HistoryEntry, Limits, Model, ModelFailure,
+    Action, Checkpoint, ContextBuilder, Failure, Feedback, FinishCheck, FullContext, HistoryEntry, Limits, Model, ModelFailure,
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation,
 )
@@ -20,7 +20,7 @@ from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, 
 from .strategies import ExecutionStrategy, Stage, StrategySelection, resolve_strategy
 from .trace import TraceEvent
 
-HARNESS_VERSION = "arcloom@5"
+HARNESS_VERSION = "arcloom@6"
 
 
 def no_retry(failure: Failure, attempt: int) -> bool:
@@ -77,16 +77,36 @@ class Harness:
         self.profile = profile
         self.plugins = resolve_plugins(plugins)
 
-    def run(self, task: Task) -> RunResult:
-        session = Run(self, task)
+    def run(
+        self, task: Task, *, resume: Optional[Checkpoint] = None,
+        event: Optional[Mapping[str, object]] = None,
+        on_checkpoint: Optional[Callable[[Checkpoint], None]] = None,
+    ) -> RunResult:
+        """Run or resume a task, optionally committing each completed strategy step.
+
+        Resumption requires the same task, profile, strategy and limits, plus a
+        matching event kind for a waiting stage. Incompatible inputs raise ValueError.
+        """
+        driver = self.strategy
+        if driver is None and (resume is not None or on_checkpoint is not None):
+            if not isinstance(self.loop, ToolLoop):
+                raise ValueError("Checkpoints require an incremental strategy or ToolLoop")
+            driver = self.loop
+        if resume is not None:
+            if (resume.state.task != task or resume.profile != self.profile
+                    or resume.strategy != driver.name or resume.limits != self.limits):
+                raise ValueError("Incompatible checkpoint")
+            if resume.stage.wait_for and (event or {}).get("kind") != resume.stage.wait_for:
+                raise ValueError("Event does not match the waiting stage")
+        session = Run(self, task, resume=resume, event=event, on_checkpoint=on_checkpoint)
         session.emit(
             "run_started", harness=HARNESS_VERSION, profile=self.profile,
             model=self.model.name if self.model is not None else None,
             context=self.context_builder.name, retry_policy=self.retry_policy.name,
             tools={name: tool.version for name, tool in self.tools.items()},
             finish_checks=[check.name for check in self.finish_checks],
-            loop=self.loop.name if self.loop is not None else None,
-            strategy=self.strategy.name if self.strategy is not None else None,
+            loop=self.loop.name if driver is None else None,
+            strategy=driver.name if driver is not None else None,
             state_store=self.state_store.name, executor=self.executor.name,
             extensions=[extension.name for extension in self.extensions],
             plugins=[
@@ -99,11 +119,13 @@ class Harness:
             max_strategy_steps=self.limits.strategy_steps,
         )
         try:
+            if resume is not None:
+                session.emit("run_resumed", previous_run_id=resume.run_id, stage=resume.stage.name)
             with ExitStack() as lifetime:
                 if self.plugins:
                     session._mount_plugins(lifetime)
-                if self.strategy is not None:
-                    reply = session._drive(self.strategy)
+                if driver is not None:
+                    reply = session._drive(driver, resume)
                 else:
                     assert self.loop is not None
                     reply = self.loop.run(session)
@@ -119,25 +141,49 @@ class Harness:
 class Run:
     """Provide one run's state, budgets and event stream to the chosen driver."""
 
-    def __init__(self, harness: Harness, task: Task) -> None:
+    def __init__(
+        self, harness: Harness, task: Task, *, resume: Optional[Checkpoint] = None,
+        event: Optional[Mapping[str, object]] = None,
+        on_checkpoint: Optional[Callable[[Checkpoint], None]] = None,
+    ) -> None:
         self._harness = harness
         self.run_id = uuid4().hex
         self.task = task
+        self.event = event
+        self._on_checkpoint = on_checkpoint
+        self._waiting: Optional[Checkpoint] = None
         self._sequence = 0
         self._started = perf_counter()
         self._store = harness.state_store(self.run_id, task)
         self._steps = self._tool_calls = 0
         self._tool_actions = 0
         self._strategy_steps = 0
+        if resume is not None:
+            self._store.save(resume.state)
+            self._steps = resume.steps
+            self._tool_calls = resume.tool_calls
+            self._tool_actions = resume.tool_actions
+            self._strategy_steps = resume.strategy_steps
         self._path: tuple[str, ...] = ()
         self._history_start = 0
         self._components = RunComponents(
             dict(harness.tools), list(harness.extensions), list(harness.finish_checks),
         )
 
-    def _drive(self, strategy: ExecutionStrategy) -> Reply:
-        stage = Stage("start")
+    def _drive(self, strategy: ExecutionStrategy, resume: Optional[Checkpoint]) -> Reply:
+        stage = Stage("start") if resume is None else replace(resume.stage, wait_for=None)
         while True:
+            if self._on_checkpoint is not None or stage.wait_for is not None:
+                point = Checkpoint(
+                    self.run_id, self._harness.profile, strategy.name, self.state, stage,
+                    self._harness.limits, self._steps, self._tool_calls, self._tool_actions, self._strategy_steps,
+                )
+                if self._on_checkpoint is not None:
+                    self._on_checkpoint(point)
+                if stage.wait_for is not None:
+                    self._waiting = point
+                    self.emit("run_waiting", stage=stage.name, wait_for=stage.wait_for)
+                    raise RunStopped("waiting")
             outcome = self._dispatch(strategy, stage)
             if isinstance(outcome, Stage):
                 stage = outcome
@@ -202,6 +248,11 @@ class Run:
 
     def emit(self, kind: str, **details: object) -> None:
         if self._harness.trace is not None:
+            if self._on_checkpoint is not None:
+                details["usage"] = dict(
+                    steps=self._steps, tool_calls=self._tool_calls,
+                    tool_actions=self._tool_actions, strategy_steps=self._strategy_steps,
+                )
             if self._path or kind == "strategy_step":
                 details["path"] = list(self._path)
             self._sequence += 1
@@ -220,7 +271,7 @@ class Run:
         self.emit_end(status)
         return RunResult(
             self.run_id, status, self.state, self._steps, self._tool_calls, answer,
-            strategy_steps=self._strategy_steps,
+            strategy_steps=self._strategy_steps, checkpoint=self._waiting,
         )
 
     def decide(self, *, feedback: Optional[Feedback] = None, include_tools: bool = True) -> Action:
@@ -301,9 +352,9 @@ class Run:
 
         for attempt in range(1, harness.limits.tool_attempts + 1):
             started = perf_counter()
-            self.emit("tool_started", step=step, tool=call.name, attempt=attempt, fields=sorted(call.arguments))
             invocation = ToolInvocation(self.run_id, step, attempt)
             self._tool_calls += 1
+            self.emit("tool_started", step=step, tool=call.name, attempt=attempt, fields=sorted(call.arguments))
             try:
                 result = dict(harness.executor.invoke(tool, dict(call.arguments), invocation))
             except ToolFailure as error:

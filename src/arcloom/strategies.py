@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, Union, cast
+from typing import TYPE_CHECKING, Optional, Protocol, Union, cast
 
 from .contracts import Reply
 from .discovery import load_entry_point
@@ -18,10 +18,13 @@ class Stage:
 
     name: str
     data: object = None
+    wait_for: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("A stage requires a non-empty name.")
+        if self.wait_for is not None and (not isinstance(self.wait_for, str) or not self.wait_for.strip()):
+            raise ValueError("A wait requires a non-empty event kind.")
 
 
 class ExecutionStrategy(Protocol):
