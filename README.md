@@ -50,7 +50,7 @@ assert (result.strategy_steps, result.steps, result.tool_calls) == (2, 0, 0)
 
 `host.run(task, on_checkpoint=save)` 在初次调度、每个顶层阶段边界和结束检查拒绝后，把 `Checkpoint` 交给同步保存函数。保存失败时异常向调用方传播。检查点包含原始任务、历史、下一阶段和已消费的额度。恢复时校验任务、配置名、策略名、预算上限与等待种类。应用负责来源校验、业务版本、存储、去重和副作用幂等。`ToolInvocation.operation_id` 可由外部执行器填入稳定的业务操作键。
 
-可恢复驱动包括 `strategy=` 和内置 `ToolLoop` 的分步形式。提供检查点回调后，Trace 事件的 `details.usage` 带累计用量，便于宿主在调用前持久化预算。普通调用沿用原有的执行路径。持久化边界是完整步骤，步骤内部的 Python 调用栈和连接由应用重建。
+`strategy=` 和内置 `ToolLoop` 按完整步骤保存检查点。自定义 `loop=` 只在进入循环前保存一次，恢复时从该入口重跑。提供检查点回调后，Trace 事件的 `details.usage` 带累计用量，便于宿主在调用前持久化预算。普通调用沿用原有的执行路径，步骤内部的 Python 调用栈和连接由应用重建。
 
 恢复时可以提供 `recover_tool(tool, arguments)`。该回调在工具钩子和参数检查通过后查询已确认的操作结果。返回历史结果会记录 `tool_recovered`，保留已扣额度并继续写入观察。返回 `None` 才按新动作扣费。应用应同时校验操作标识、工具版本和参数。
 
@@ -81,6 +81,8 @@ assert events[-1].run_id == result.run_id
 ```
 
 ## 集成
+
+`Context.messages` 接受历史轮次中的 `Message("user", text)` 和 `Message("assistant", text)`。`Context.references` 可携带结构化的摘要、偏好或固定版本引用。两者默认为空，当前任务的工具观察与纠正反馈仍在 `history`。应用可用 `before_model` 传入这些数据，`context_built` 只记录数量。
 
 - `Harness.run(Task)` 返回 `RunResult`。模型和工具通过 [contracts.py](src/arcloom/contracts.py) 交换动作与观察。运行上限和预期失败有明确状态，意外组件异常记录后向调用方传播。
 - 用 [Profile](src/arcloom/profiles.py) 选择[执行策略](src/arcloom/strategies.py)或[循环](src/arcloom/loops.py)，按需注入模型、工具、存储与执行器。自定义工作流通过 `Run` 计数并发出事件，由调用方选择写入方式。

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Literal, Mapping, Optional, Protocol, Union
 
 if TYPE_CHECKING:
@@ -108,10 +108,24 @@ class State:
 
 
 @dataclass(frozen=True)
+class Message:
+    """One prior conversational message, distinct from an in-flight tool observation."""
+
+    role: Literal["user", "assistant"]
+    content: str
+
+    def __post_init__(self) -> None:
+        if self.role not in ("user", "assistant") or not isinstance(self.content, str):
+            raise ValueError("A conversation message requires a user or assistant role and text.")
+
+
+@dataclass(frozen=True)
 class Context:
     task: Task
     history: tuple[HistoryEntry, ...]
     tools: tuple[ToolSpec, ...]
+    messages: tuple[Message, ...] = ()
+    references: Mapping[str, object] = field(default_factory=dict)
 
 
 class Model(Protocol):

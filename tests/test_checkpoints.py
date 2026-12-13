@@ -16,6 +16,21 @@ class Track:
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_custom_loop_uses_one_entry_checkpoint(self):
+        class Direct:
+            name = "direct@1"
+
+            def run(self, session):
+                return Reply(session.task.request)
+
+        host = Profile("custom", loop=Direct()).build()
+        saved = []
+        host.run(self.task, on_checkpoint=saved.append)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(host.run(self.task, resume=saved[0]).answer, self.task.request)
+        with self.assertRaises(ValueError):
+            host.run(self.task, resume=replace(saved[0], stage=Stage("other")))
+
     def setUp(self):
         self.task = Task("key", "request")
         self.calls = []

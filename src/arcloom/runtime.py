@@ -90,13 +90,14 @@ class Harness:
         matching event kind for a waiting stage. Incompatible inputs raise ValueError.
         """
         driver = self.strategy
-        if driver is None and (resume is not None or on_checkpoint is not None):
-            if not isinstance(self.loop, ToolLoop):
-                raise ValueError("Checkpoints require an incremental strategy or ToolLoop")
+        if isinstance(self.loop, ToolLoop) and (resume is not None or on_checkpoint is not None):
             driver = self.loop
         if resume is not None:
+            active_name = driver.name if driver is not None else self.loop.name
+            if driver is None and resume.stage != Stage("start"):
+                raise ValueError("A custom loop can only restart at its entry boundary")
             if (resume.state.task != task or resume.profile != self.profile
-                    or resume.strategy != driver.name or resume.limits != self.limits):
+                    or resume.strategy != active_name or resume.limits != self.limits):
                 raise ValueError("Incompatible checkpoint")
             if resume.stage.wait_for and (event or {}).get("kind") != resume.stage.wait_for:
                 raise ValueError("Event does not match the waiting stage")
@@ -135,6 +136,8 @@ class Harness:
                     reply = session._drive(driver, resume)
                 else:
                     assert self.loop is not None
+                    if on_checkpoint is not None:
+                        on_checkpoint(session._point(self.loop.name, Stage("start")))
                     reply = self.loop.run(session)
         except RunStopped as stopped:
             return session.finish(str(stopped))
@@ -179,14 +182,17 @@ class Run:
             dict(harness.tools), list(harness.extensions), list(harness.finish_checks),
         )
 
+    def _point(self, driver: str, stage: Stage) -> Checkpoint:
+        return Checkpoint(
+            self.run_id, self._harness.profile, driver, self.state, stage,
+            self._harness.limits, self._steps, self._tool_calls, self._tool_actions, self._strategy_steps,
+        )
+
     def _drive(self, strategy: ExecutionStrategy, resume: Optional[Checkpoint]) -> Reply:
         stage = Stage("start") if resume is None else replace(resume.stage, wait_for=None)
         while True:
             if self._on_checkpoint is not None or stage.wait_for is not None:
-                point = Checkpoint(
-                    self.run_id, self._harness.profile, strategy.name, self.state, stage,
-                    self._harness.limits, self._steps, self._tool_calls, self._tool_actions, self._strategy_steps,
-                )
+                point = self._point(strategy.name, stage)
                 if self._on_checkpoint is not None:
                     self._on_checkpoint(point)
                 if stage.wait_for is not None:
@@ -305,7 +311,10 @@ class Run:
                 self.emit("extension_applied", step=step, point="before_model", name=extension.name)
         if not include_tools and context.tools:
             context = replace(context, tools=())
-        self.emit("context_built", step=step, entries=len(context.history))
+        context_info = {}
+        if context.messages or context.references:
+            context_info = {"messages": len(context.messages), "references": len(context.references)}
+        self.emit("context_built", step=step, entries=len(context.history), **context_info)
         started = perf_counter()
         try:
             decision = harness.model.decide(context)
