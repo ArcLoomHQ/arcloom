@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/arcloom.png" width="144" alt="ArcLoom"></p>
+
 # ArcLoom
 
 ArcLoom 是一个面向工具调用的 Python 运行内核。它为每次执行维护独立的状态、预算和事件，按依赖顺序装配插件，在运行结束时释放资源。需要 Python 3.9 或更高版本，运行时只依赖标准库。
