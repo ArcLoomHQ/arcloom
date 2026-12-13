@@ -6,11 +6,11 @@ from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
 from time import perf_counter
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 from uuid import uuid4
 
 from .contracts import (
-    Action, ContextBuilder, Failure, Feedback, FinishCheck, FullContext, Limits, Model, ModelFailure,
+    Action, ContextBuilder, Failure, Feedback, FinishCheck, FullContext, HistoryEntry, Limits, Model, ModelFailure,
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation,
 )
@@ -20,7 +20,7 @@ from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, 
 from .strategies import ExecutionStrategy, Stage, StrategySelection, resolve_strategy
 from .trace import TraceEvent
 
-HARNESS_VERSION = "arcloom@4"
+HARNESS_VERSION = "arcloom@5"
 
 
 def no_retry(failure: Failure, attempt: int) -> bool:
@@ -129,24 +129,55 @@ class Run:
         self._steps = self._tool_calls = 0
         self._tool_actions = 0
         self._strategy_steps = 0
+        self._path: tuple[str, ...] = ()
+        self._history_start = 0
         self._components = RunComponents(
             dict(harness.tools), list(harness.extensions), list(harness.finish_checks),
         )
 
     def _drive(self, strategy: ExecutionStrategy) -> Reply:
         stage = Stage("start")
-        while self._strategy_steps < self._harness.limits.strategy_steps:
-            self._strategy_steps += 1
-            self.emit("strategy_step", strategy_step=self._strategy_steps, stage=stage.name)
-            outcome = strategy.step(self, stage)
+        while True:
+            outcome = self._dispatch(strategy, stage)
             if isinstance(outcome, Stage):
                 stage = outcome
-            elif isinstance(outcome, Reply):
-                if self.check_finish(outcome):
-                    return outcome
-            else:
-                raise TypeError("A strategy step must return a Stage or Reply.")
-        raise RunStopped("strategy_step_limit")
+            elif self.check_finish(outcome):
+                return outcome
+
+    def _dispatch(self, strategy: ExecutionStrategy, stage: Stage) -> Union[Stage, Reply]:
+        if self._strategy_steps >= self._harness.limits.strategy_steps:
+            raise RunStopped("strategy_step_limit")
+        self._strategy_steps += 1
+        self.emit(
+            "strategy_step", strategy_step=self._strategy_steps, strategy=strategy.name,
+            stage=stage.name,
+        )
+        outcome = strategy.step(self, stage)
+        if not isinstance(outcome, (Stage, Reply)):
+            raise TypeError("A strategy step must return a Stage or Reply.")
+        return outcome
+
+    def step_child(
+        self, strategy: ExecutionStrategy, stage: Stage, *, request: str, slot: str, history_start: int,
+    ) -> Union[Stage, Reply]:
+        """Advance one synchronous child step under the current budgets and plugin lifetime.
+
+        Pass the same request, trace slot and parent-relative history offset on each
+        step of a child. The parent owns the returned stage or intermediate reply.
+        Invalid scope arguments raise ValueError. Only the outer reply is checked.
+        """
+        if not isinstance(request, str) or not isinstance(slot, str) or not slot.strip():
+            raise ValueError("A child needs a text request and a non-empty trace slot.")
+        if type(history_start) is not int or not 0 <= history_start <= len(self.state.history):
+            raise ValueError("Child history_start must be a valid offset in the parent's history.")
+        parent = self.task, self._path, self._history_start
+        self.task = replace(self.task, request=request)
+        self._path += (slot,)
+        self._history_start += history_start
+        try:
+            return self._dispatch(strategy, stage)
+        finally:
+            self.task, self._path, self._history_start = parent
 
     def _mount_plugins(self, lifetime: ExitStack) -> None:
         mount_plugins(self._harness.plugins, self._components, lifetime)
@@ -159,10 +190,20 @@ class Run:
 
     @property
     def state(self) -> State:
-        return self._store.load()
+        state = self._store.load()
+        if self._path:
+            return State(self.task, state.history[self._history_start:])
+        return state
+
+    def _append_history(self, entry: HistoryEntry) -> None:
+        state = self._store.load()
+        self._store.save(replace(state, history=state.history + (entry,)))
+        self.emit("state_updated", step=self._steps, entries=len(state.history) + 1)
 
     def emit(self, kind: str, **details: object) -> None:
         if self._harness.trace is not None:
+            if self._path or kind == "strategy_step":
+                details["path"] = list(self._path)
             self._sequence += 1
             self._harness.trace(TraceEvent(
                 self.run_id, self.task.task_id, self._sequence,
@@ -236,9 +277,7 @@ class Run:
             if extension.after_tool is not None:
                 observation = extension.after_tool(observation)
                 self.emit("extension_applied", step=self._steps, point="after_tool", name=extension.name)
-        state = self.state
-        self._store.save(replace(state, history=state.history + (observation,)))
-        self.emit("state_updated", step=self._steps, entries=len(state.history) + 1)
+        self._append_history(observation)
         return observation
 
     def _execute_tool(self, call: ToolCall) -> Observation:
@@ -290,8 +329,7 @@ class Run:
             feedback = check.check(state, reply)
             self.emit("finish_checked", step=self._steps, check=check.name, accepted=feedback is None)
             if feedback is not None:
-                self._store.save(replace(state, history=state.history + (feedback,)))
-                self.emit("state_updated", step=self._steps, entries=len(state.history) + 1)
+                self._append_history(feedback)
                 return False
         return True
 

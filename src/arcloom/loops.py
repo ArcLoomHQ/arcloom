@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, Union
 
 from .contracts import Reply, ToolCall
+from .strategies import Stage
 
 if TYPE_CHECKING:
     from .runtime import Run
@@ -20,10 +21,19 @@ class AgentLoop(Protocol):
 class ToolLoop:
     name = "tool-loop@1"
 
+    def step(self, session: Run, stage: Stage) -> Union[Stage, Reply]:
+        """Make a single decision so the tool loop can participate in a composition."""
+        action = session.decide()
+        if isinstance(action, ToolCall):
+            session.call_tool(action)
+            return Stage("observe")
+        return action
+
     def run(self, session: Run) -> Reply:
+        stage = Stage("start")
         while True:
-            action = session.decide()
-            if isinstance(action, ToolCall):
-                session.call_tool(action)
-            elif session.check_finish(action):
-                return action
+            outcome = self.step(session, stage)
+            if isinstance(outcome, Stage):
+                stage = outcome
+            elif session.check_finish(outcome):
+                return outcome

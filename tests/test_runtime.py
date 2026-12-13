@@ -2,6 +2,7 @@ import unittest
 
 from arcloom import Harness
 from arcloom.contracts import Decision, Limits, Reply, Task, Tool, ToolCall, ToolSpec
+from arcloom.loops import ToolLoop
 
 
 class EchoModel:
@@ -33,6 +34,13 @@ class RunTests(unittest.TestCase):
         self.assertEqual(result.status, "step_limit")
         self.assertIsNone(result.answer)
         self.assertEqual(result.state.history[0].result["value"], "ok")
+
+    def test_tool_loop_can_be_scheduled_incrementally(self):
+        direct = Harness(EchoModel(), (self.tool,)).run(self.task)
+        scheduled = Harness(EchoModel(), (self.tool,), strategy=ToolLoop()).run(self.task)
+        self.assertEqual((direct.strategy_steps, scheduled.strategy_steps), (0, 2))
+        self.assertEqual(scheduled.state, direct.state)
+        self.assertEqual((scheduled.answer, scheduled.steps, scheduled.tool_calls), ("ok", 2, 1))
 
     def test_trace_accounts_for_one_tool_execution(self):
         events = []

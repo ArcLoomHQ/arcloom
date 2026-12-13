@@ -34,9 +34,19 @@ assert (result.strategy_steps, result.steps, result.tool_calls) == (2, 0, 0)
 
 也可以通过 Python 包的 `arcloom.strategies` 入口导出带 `name` 和 `step` 的策略实例，调用方用 `Profile("plain", strategy="入口名")` 选择。把可变的任务数据放在阶段中，因为同一个实例可能服务多次运行。
 
+## 组合策略的调用契约
+
+编排包可以调用 `session.step_child(child, stage, request=text, slot="second", history_start=offset)`。传入已装配的策略实例。每次只推进一个子步骤，返回 `Stage` 时由编排者保存它，下一轮继续。子策略使用同一个 `Run`，各层的 `step` 都扣一次调度额度，模型和工具计数也共享。
+
+1. 进入子策略前记录 `offset = len(session.state.history)`。后续步骤沿用相同的偏移、请求和位置。偏移相对于当前父级的历史，越界会引发 `ValueError`。
+2. 子策略看到的任务沿用原任务 ID 和指令，正文取自 `request`。模型上下文只包含当前偏移后的历史。根运行保留原始任务和全部证据。调用结束或抛出异常时恢复父级视图。
+3. `Reply` 是交给编排者的中间结果。通常仅将 `completed` 的文本交给下游，`failed` 或 `needs_input` 直接返回。宿主只对顶层提交的答复执行结束检查。
+
+`slot` 是可记录的位置标识。Trace 用 `path` 标明嵌套位置，`strategy_step` 记录策略版本和阶段名。子步骤同步执行，同一个 `Run` 由一个调用栈使用。共享的插件对象和外部资源仍由调用方管理访问范围。
+
 ## 默认工具循环
 
-只配置模型和工具时采用 `ToolLoop`。已有 `loop=` 继续使用 `run(session)` 协议，由循环自行组织结束检查，`strategy_steps` 为 0。`loop` 和 `strategy` 同时配置时将报错。
+只配置模型和工具时采用 `ToolLoop`。已有 `loop=` 继续使用 `run(session)` 协议，由循环自行组织结束检查，`strategy_steps` 为 0。`loop` 和 `strategy` 同时配置时将报错。也可从 `arcloom.loops` 导入 `ToolLoop`，将 `ToolLoop()` 作为普通的分步策略参与组合。
 
 ```python
 from arcloom import Profile
