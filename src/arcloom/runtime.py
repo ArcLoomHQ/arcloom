@@ -15,7 +15,7 @@ from .contracts import (
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation,
 )
-from .control import ToolAccess
+from .control import RunControl, RunStopped, ToolAccess
 from .loops import AgentLoop, ToolLoop
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
 from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
@@ -31,10 +31,6 @@ def no_retry(failure: Failure, attempt: int) -> bool:
 
 
 NO_RETRY = RetryPolicy("no-retry@1", no_retry)
-
-
-class RunStopped(Exception):
-    """An expected end condition enforced by the runtime."""
 
 
 class Harness:
@@ -91,6 +87,7 @@ class Harness:
         event: Optional[Mapping[str, object]] = None,
         on_checkpoint: Optional[Callable[[Checkpoint], None]] = None,
         recover_tool: Optional[ToolRecovery] = None,
+        control: Optional[RunControl] = None,
     ) -> RunResult:
         """Run or resume a task, optionally committing each completed strategy step.
 
@@ -113,7 +110,7 @@ class Harness:
             raise ValueError("Tool recovery requires a checkpoint")
         session = Run(
             self, task, resume=resume, event=event, on_checkpoint=on_checkpoint,
-            recover_tool=recover_tool,
+            recover_tool=recover_tool, control=control,
         )
         session.emit(
             "run_started", harness=HARNESS_VERSION, profile=self.profile,
@@ -137,6 +134,7 @@ class Harness:
             max_strategy_steps=self.limits.strategy_steps,
         )
         try:
+            session.control.check()
             if resume is not None:
                 session.emit("run_resumed", previous_run_id=resume.run_id, stage=resume.stage.name)
             with ExitStack() as lifetime:
@@ -149,6 +147,7 @@ class Harness:
                     if on_checkpoint is not None:
                         on_checkpoint(session._point(self.loop.name, Stage("start")))
                     reply = self.loop.run(session)
+                session.control.check()
         except RunStopped as stopped:
             return session.finish(str(stopped))
         except Exception as error:
@@ -166,7 +165,9 @@ class Run:
         event: Optional[Mapping[str, object]] = None,
         on_checkpoint: Optional[Callable[[Checkpoint], None]] = None,
         recover_tool: Optional[ToolRecovery] = None,
+        control: Optional[RunControl] = None,
     ) -> None:
+        self.control = control if control is not None else RunControl()
         self._harness = harness
         self.run_id = uuid4().hex
         self.task = task
@@ -216,6 +217,7 @@ class Run:
                 return outcome
 
     def _dispatch(self, strategy: ExecutionStrategy, stage: Stage) -> Union[Stage, Reply]:
+        self.control.check()
         if self._strategy_steps >= self._harness.limits.strategy_steps:
             raise RunStopped("strategy_step_limit")
         self._strategy_steps += 1
@@ -223,7 +225,9 @@ class Run:
             "strategy_step", strategy_step=self._strategy_steps, strategy=strategy.name,
             stage=stage.name,
         )
+        self.control.check()
         outcome = strategy.step(self, stage)
+        self.control.check()
         if not isinstance(outcome, (Stage, Reply)):
             raise TypeError("A strategy step must return a Stage or Reply.")
         return outcome
@@ -305,6 +309,7 @@ class Run:
         The strategy still decides whether to execute a returned tool request.
         """
         harness = self._harness
+        self.control.check()
         if harness.model is None:
             raise ValueError("Run.decide requires a model in the profile.")
         if self._steps >= harness.limits.steps:
@@ -339,7 +344,13 @@ class Run:
         self.emit("context_built", step=step, entries=len(context.history), **context_info)
         started = perf_counter()
         try:
-            decision = harness.model.decide(context)
+            self.control.check()
+            streaming = getattr(harness.model, "decide_stream", None)
+            if streaming is not None and getattr(harness.model, "stream", False) is True:
+                decision = streaming(context, self.control.delta)
+            else:
+                decision = harness.model.decide(context)
+            self.control.check()
         except ModelFailure as error:
             self.emit("model_failed", step=step, code=str(error), elapsed_ms=elapsed_ms(started))
             raise RunStopped("model_error") from error
@@ -365,6 +376,7 @@ class Run:
         self._tool_actions += 1
 
     def call_tool(self, call: ToolCall) -> Observation:
+        self.control.check()
         if self._recover_tool is None:
             self._charge_action()
         observation = self._execute_tool(call)
@@ -406,6 +418,7 @@ class Run:
             self._charge_action()
 
         for attempt in range(1, harness.limits.tool_attempts + 1):
+            self.control.check()
             started = perf_counter()
             invocation = ToolInvocation(self.run_id, step, attempt)
             self._tool_calls += 1
@@ -430,6 +443,7 @@ class Run:
         raise AssertionError("Positive tool-attempt limit guarantees a result.")
 
     def check_finish(self, reply: Reply) -> bool:
+        self.control.check()
         state = self.state
         for check in self._components.finish_checks:
             feedback = check.check(state, reply)
