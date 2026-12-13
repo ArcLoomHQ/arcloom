@@ -2,16 +2,52 @@
 
 # ArcLoom
 
-ArcLoom 是一个支持多种执行策略的 Python 运行内核。每次运行独立维护状态、预算和事件，按依赖顺序装配插件，在运行结束时释放资源。需要 Python 3.9 或更高版本，运行时只依赖标准库。
+运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-## 最小运行
+**Python 3.9+** · [版本 0.1.6](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+
+## 安装
+
+内核运行时只依赖 Python 标准库。构建工具由 pip 按项目声明安装。
+
+激活虚拟环境，在本仓库根目录执行。
+
+```shell
+python -m pip install .
+```
+
+## 快速开始
+
+不需要模型或工具，直接用策略完成一次任务。将以下代码保存到临时目录下的 `demo.py`，用当前环境执行 `python demo.py`。
+
+```python
+from arcloom import Profile
+from arcloom.contracts import Reply, Task
+
+class Clean:
+    name = "clean@1"
+    def step(self, session, stage):
+        return Reply(session.task.request.strip())
+
+result = Profile("demo", strategy=Clean()).build().run(Task("one", "  hello  "))
+print(result.answer, result.steps, result.tool_calls)
+```
+
+预期输出
+
+```text
+hello 0 0
+```
+
+## 使用说明
+
+### 最小运行
 
 从仓库根目录执行 `python -m pip install .`。以下流程用两个普通 Python 步骤完成任务。
 
 ```python
 from arcloom import Profile, Stage
 from arcloom.contracts import Reply, Task
-
 
 class Normalize:
     name = "normalize@1"
@@ -20,7 +56,6 @@ class Normalize:
         if stage.name == "start":
             return Stage("render", session.task.request.strip())
         return Reply(stage.data.upper())
-
 
 profile = Profile("plain", strategy=Normalize())
 result = profile.build().run(Task("one", "  ready  "))
@@ -34,7 +69,7 @@ assert (result.strategy_steps, result.steps, result.tool_calls) == (2, 0, 0)
 
 也可以通过 Python 包的 `arcloom.strategies` 入口导出带 `name` 和 `step` 的策略实例，调用方用 `Profile("plain", strategy="入口名")` 选择。把可变的任务数据放在阶段中，因为同一个实例可能服务多次运行。
 
-## 组合策略的调用契约
+### 组合策略的调用契约
 
 编排包可以调用 `session.step_child(child, stage, request=text, slot="second", history_start=offset)`。传入已装配的策略实例。每次只推进一个子步骤，返回 `Stage` 时由编排者保存它，下一轮继续。子策略使用同一个 `Run`，各层的 `step` 都扣一次调度额度，模型和工具计数也共享。
 
@@ -44,7 +79,7 @@ assert (result.strategy_steps, result.steps, result.tool_calls) == (2, 0, 0)
 
 `slot` 是可记录的位置标识。Trace 用 `path` 标明嵌套位置，`strategy_step` 记录策略版本和阶段名。子步骤同步执行，同一个 `Run` 由一个调用栈使用。共享的插件对象和外部资源仍由调用方管理访问范围。
 
-## 等待和恢复
+### 等待和恢复
 
 策略可返回 `Stage("confirm", data, wait_for="approved")`。宿主在调度该阶段前释放本轮资源，返回 `status="waiting"` 和 `result.checkpoint`。调用 `host.run(task, resume=result.checkpoint, event={"kind": "approved"})` 后，当前策略从 `confirm` 继续，通过 `session.event` 读取输入。新的运行 ID 由 `run_resumed.previous_run_id` 关联，历史和累计预算延续。
 
@@ -54,14 +89,13 @@ assert (result.strategy_steps, result.steps, result.tool_calls) == (2, 0, 0)
 
 恢复时可以提供 `recover_tool(tool, arguments)`。该回调在工具钩子和参数检查通过后查询已确认的操作结果。返回历史结果会记录 `tool_recovered`，保留已扣额度并继续写入观察。返回 `None` 才按新动作扣费。应用应同时校验操作标识、工具版本和参数。
 
-## 默认工具循环
+### 默认工具循环
 
 只配置模型和工具时采用 `ToolLoop`。已有 `loop=` 继续使用 `run(session)` 协议，由循环自行组织结束检查，`strategy_steps` 为 0。`loop` 和 `strategy` 同时配置时将报错。也可从 `arcloom.loops` 导入 `ToolLoop`，将 `ToolLoop()` 作为普通的分步策略参与组合。
 
 ```python
 from arcloom import Profile
 from arcloom.contracts import Decision, Reply, Task, Tool, ToolCall, ToolSpec
-
 
 class Lookup:
     name = "lookup@1"
@@ -71,7 +105,6 @@ class Lookup:
             return Decision(ToolCall("read", {}))
         return Decision(Reply(context.history[-1].result["value"]))
 
-
 tool = Tool(ToolSpec("read", "Read the value", ()), "1", lambda args, invocation: {"value": "ok"})
 events = []
 profile = Profile("local", Lookup(), (tool,))
@@ -80,7 +113,7 @@ assert (result.answer, result.steps, result.tool_calls) == ("ok", 2, 1)
 assert events[-1].run_id == result.run_id
 ```
 
-## 集成
+### 集成
 
 `Profile(context_policy=...)` 可在所有 `before_model` 钩子完成之后为当前调用生成 `ContextPlan`。`prepare(context, model=..., run_id=...)` 返回最终视图和可记录的统计，原始状态交给运行时保存。`ContextOverflow` 会产生 `context_rejected`，运行状态为 `context_limit`，此次模型调用计数为 0。`context_built.details.budget` 为本地计算，`model_decided` 保留模型提供的实际用量。
 
@@ -91,10 +124,24 @@ assert events[-1].run_id == result.run_id
 - 外部包在 `arcloom.plugins` 导出 [Plugin](src/arcloom/plugins.py) 实例，以带主版本的服务键声明依赖。装配时登记 `on_close` 清理资源。应用可在 `arcloom.profiles` 导出 Profile 或无参工厂。
 - 用 `python -m unittest discover -s tests -v` 检查公共行为。扩展各自在独立仓库构建、安装及测试。
 
-## 执行边界（0.1.6）
+### 执行边界（0.1.6）
 
 - `Profile(access=ToolAccess(allow=["lookup"], deny=[]), ...)` 只暴露允许的工具。省略 allow 表示继承，空列表全部拒绝，deny 优先。调用前最后一个钩子完成后再次核对实际工具名。禁止的工具返回 tool_forbidden，未注册的名称仍是 unknown_tool。可信插件仍在同一解释器中运行。
 - `host.run(task, control=RunControl(timeout=10, on_delta=callback))` 在边界检查取消和期限。可以从别的线程调用 control.cancel()。回调收到未经验证的原始模型内容，Trace 不写入片段。同步阻塞函数需要自行配置超时。异步入口见 [arcloom-async](https://github.com/ArcLoomHQ/arcloom-async)。
 - 模型可提供 candidates(task) 和 retryable(error)。每次切换都重新执行上下文准备，按实际选择的渲染器核算，分别消耗模型步数。见 [arcloom-router](https://github.com/ArcLoomHQ/arcloom-router)。
 - `Run.step_child` 推进一步策略，沿用本次运行。`Run.delegate(child_profile, task)` 创建独立运行。也可把 `Delegation(profile, make_task, project)` 用作工具处理器。make_task 接收参数和调用记录，project 将子结果裁成必要证据。只支持一层同步委派，父配置需显式 TreeLimits，子配置需显式 allow。由父调用方决定授权边界，新运行使用独立的状态和局部 Limits，整棵树共用控制信号和 TreeLimits。实际重试也扣工具总额。辅助摘要等域外调用另计。
 - Trace 通过 run_started.parent_run_id 和 child_finished.child_run_id 关联。步骤和调用次数仍按本次运行统计，根结果的 tree_steps 和 tree_tool_calls 记录任务树累计用量。检查点新增两个累计值和 scope_key，旧检查点使用缺省权限和原有计数。权限和树额度变化时拒绝恢复。完整示例见 [馆藏包](https://github.com/ArcLoomHQ/arcloom-library)。
+
+## 测试与验证
+
+在仓库根目录运行[测试用例](tests/)。
+
+```shell
+python -m unittest discover -s tests -v
+```
+
+上面的快速示例和回归测试不需要远程模型凭据。提交问题时请附上 Python 版本、最小输入和预期结果，并删去本地凭据与用户数据。
+
+## 许可证
+
+本项目采用 [Apache License 2.0](LICENSE)，SPDX 标识为 `Apache-2.0`。
