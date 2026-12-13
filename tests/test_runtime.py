@@ -33,3 +33,12 @@ class RunTests(unittest.TestCase):
         self.assertEqual(result.status, "step_limit")
         self.assertIsNone(result.answer)
         self.assertEqual(result.state.history[0].result["value"], "ok")
+
+    def test_trace_accounts_for_one_tool_execution(self):
+        events = []
+        result = Harness(EchoModel(), (self.tool,), trace=events.append).run(self.task)
+        self.assertEqual({event.run_id for event in events}, {result.run_id})
+        self.assertEqual([event.sequence for event in events], list(range(1, len(events) + 1)))
+        self.assertEqual(events[0].kind, "run_started")
+        self.assertEqual(events[-1].kind, "run_finished")
+        self.assertEqual(events[-1].details["tool_calls"], 1)
