@@ -312,6 +312,26 @@ class Run:
         self.control.check()
         if harness.model is None:
             raise ValueError("Run.decide requires a model in the profile.")
+        router = harness.model
+        if getattr(type(router), "candidates", None) is None:
+            return self._decide_with(router, feedback, include_tools)
+        candidates = tuple(router.candidates(self.task))
+        if not candidates:
+            raise ValueError("No model candidates")
+        for index, model in enumerate(candidates):
+            try:
+                return self._decide_with(model, feedback, include_tools)
+            except RunStopped as error:
+                cause = error.__cause__
+                if (not isinstance(cause, ModelFailure) or index + 1 >= len(candidates)
+                        or not router.retryable(cause)):
+                    raise
+                self.emit("model_fallback", previous=model.name, next=candidates[index + 1].name)
+        raise AssertionError("No model decision")
+
+    def _decide_with(self, model: Model, feedback, include_tools) -> Action:
+        harness = self._harness
+        self.control.check()
         if self._steps >= harness.limits.steps:
             raise RunStopped("step_limit")
         step = self._steps + 1
@@ -329,7 +349,7 @@ class Run:
         context_info = {}
         if harness.context_policy is not None:
             try:
-                plan = harness.context_policy.prepare(context, model=harness.model, run_id=self.run_id)
+                plan = harness.context_policy.prepare(context, model=model, run_id=self.run_id)
             except ContextOverflow as error:
                 self.emit("context_rejected", step=step, budget=dict(error.report))
                 raise RunStopped("context_limit") from error
@@ -341,18 +361,18 @@ class Run:
             self._steps = step
         if context.messages or context.references:
             context_info.update(messages=len(context.messages), references=len(context.references))
-        self.emit("context_built", step=step, entries=len(context.history), **context_info)
+        self.emit("context_built", model=model.name, step=step, entries=len(context.history), **context_info)
         started = perf_counter()
         try:
             self.control.check()
-            streaming = getattr(harness.model, "decide_stream", None)
-            if streaming is not None and getattr(harness.model, "stream", False) is True:
+            streaming = getattr(model, "decide_stream", None)
+            if streaming is not None and getattr(model, "stream", False) is True:
                 decision = streaming(context, self.control.delta)
             else:
-                decision = harness.model.decide(context)
+                decision = model.decide(context)
             self.control.check()
         except ModelFailure as error:
-            self.emit("model_failed", step=step, code=str(error), elapsed_ms=elapsed_ms(started))
+            self.emit("model_failed", model=model.name, step=step, code=str(error), elapsed_ms=elapsed_ms(started))
             raise RunStopped("model_error") from error
         for extension in self._components.extensions:
             if extension.after_model is not None:
@@ -360,7 +380,7 @@ class Run:
                 self.emit("extension_applied", step=step, point="after_model", name=extension.name)
         action = decision.action
         self.emit(
-            "model_decided", step=step, action=type(action).__name__,
+            "model_decided", model=model.name, step=step, action=type(action).__name__,
             tool=action.name if isinstance(action, ToolCall) else None,
             input_tokens=decision.input_tokens, output_tokens=decision.output_tokens,
             elapsed_ms=elapsed_ms(started),
