@@ -15,13 +15,14 @@ from .contracts import (
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation,
 )
+from .control import ToolAccess
 from .loops import AgentLoop, ToolLoop
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
 from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
 from .strategies import ExecutionStrategy, Stage, StrategySelection, resolve_strategy
 from .trace import TraceEvent
 
-HARNESS_VERSION = "arcloom@7"
+HARNESS_VERSION = "arcloom@8"
 ToolRecovery = Callable[[Tool, Mapping[str, object]], Optional[Mapping[str, object]]]
 
 
@@ -55,6 +56,7 @@ class Harness:
         plugins: tuple[PluginSelection, ...] = (),
         strategy: Optional[StrategySelection] = None,
         context_policy: Optional[ContextPolicy] = None,
+        access: ToolAccess = ToolAccess(),
     ) -> None:
         if loop is not None and strategy is not None:
             raise ValueError("Choose either loop or strategy for this run.")
@@ -62,6 +64,9 @@ class Harness:
             if model is None:
                 raise ValueError("The default tool loop requires a model.")
             loop = ToolLoop()
+        if not isinstance(access, ToolAccess):
+            raise TypeError("Expected ToolAccess")
+        self.access = access
         self.loop = loop
         self.strategy = resolve_strategy(strategy) if strategy is not None else None
         self.model = model
@@ -126,6 +131,7 @@ class Harness:
                  "provides": list(plugin.provides), "requires": list(plugin.requires)}
                 for plugin in self.plugins
             ],
+            tool_allow=self.access.allow, tool_deny=self.access.deny,
             max_steps=self.limits.steps, max_tool_attempts=self.limits.tool_attempts,
             max_tool_actions=self.limits.tool_actions,
             max_strategy_steps=self.limits.strategy_steps,
@@ -306,7 +312,7 @@ class Run:
         step = self._steps + 1
         if harness.context_policy is None:
             self._steps = step
-        specs = tuple(tool.spec for tool in self._components.tools.values()) if include_tools else ()
+        specs = harness.access.visible(tool.spec for tool in self._components.tools.values()) if include_tools else ()
         context = harness.context_builder(self.state, specs)
         if feedback is not None:
             context = replace(context, history=context.history + (feedback,))
@@ -314,8 +320,7 @@ class Run:
             if extension.before_model is not None:
                 context = extension.before_model(context)
                 self.emit("extension_applied", step=step, point="before_model", name=extension.name)
-        if not include_tools and context.tools:
-            context = replace(context, tools=())
+        context = replace(context, tools=harness.access.visible(context.tools) if include_tools else ())
         context_info = {}
         if harness.context_policy is not None:
             try:
@@ -324,8 +329,9 @@ class Run:
                 self.emit("context_rejected", step=step, budget=dict(error.report))
                 raise RunStopped("context_limit") from error
             context = plan.context
-            if not include_tools and context.tools:
-                context = replace(context, tools=())
+            visible = harness.access.visible(context.tools) if include_tools else ()
+            if visible != context.tools:
+                context = replace(context, tools=visible)
             context_info["budget"] = dict(plan.report)
             self._steps = step
         if context.messages or context.references:
@@ -388,6 +394,8 @@ class Run:
         tool = self._components.tools.get(call.name)
         if tool is None:
             return self._reject(call, Failure("unknown_tool"))
+        if not harness.access.permits(call.name):
+            return self._reject(call, Failure("tool_forbidden"))
         if not valid_arguments(tool, call):
             return self._reject(call, Failure("invalid_arguments"))
         if self._recover_tool is not None:
