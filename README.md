@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.8](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.9](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -40,6 +40,8 @@ hello 0 0
 ```
 
 ## 使用说明
+
+默认工具循环支持 `ToolBatch`，每批最多 64 个带独立编号的调用。按返回次序逐个校验、扣费和执行，不能将多个写操作视为原子提交。自定义策略和单工具循环收到批次时拒绝。具名工具结果使用 LinkedObservation，其中的原始参数属于私有运行状态。run_finished 的 stop_source 和 boundary 可定位停止来源和执行边界。
 
 ### 授权与调度提交
 

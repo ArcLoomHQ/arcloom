@@ -17,7 +17,7 @@ from .contracts import (
     Action, Checkpoint, ContextBuilder, ContextOverflow, ContextPolicy, Failure, Feedback, FinishCheck,
     FullContext, HistoryEntry, Limits, Model, ModelFailure,
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
-    ToolInvocation,
+    ToolInvocation, ToolBatch, LinkedObservation,
 )
 from .control import activate, Delegation, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
 from .loops import AgentLoop, ToolLoop
@@ -244,6 +244,7 @@ class Run:
         self._tree = _parent._tree if _parent is not None else TreeBudget(harness.tree_limits, resume)
         self._sequence = 0
         self._started = perf_counter()
+        self._boundary = 'start'
         self._store = harness.state_store(self.run_id, task)
         self._steps = self._tool_calls = 0
         self._tool_actions = 0
@@ -291,6 +292,7 @@ class Run:
                 return outcome
 
     def _dispatch(self, strategy: ExecutionStrategy, stage: Stage) -> Union[Stage, Reply]:
+        self._boundary = 'strategy'
         self.control.check()
         if self._strategy_steps >= self._harness.limits.strategy_steps:
             raise RunStopped("strategy_step_limit")
@@ -369,9 +371,15 @@ class Run:
                 ))
 
     def emit_end(self, status: str) -> None:
+        source = self.control.source
+        if status == "timeout":
+            source = "deadline"
+        elif status.endswith("_limit"):
+            source = "budget"
         self.emit(
-            "run_finished", status=status, stop_reason=self.control.reason, stop_source=self.control.source,
-            stop_requested_at=self.control.requested_at,
+            "run_finished", status=status, stop_reason=self.control.reason or (status if source else None),
+            stop_source=source,
+            stop_requested_at=self.control.requested_at, boundary=self._boundary,
             tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown, effects=list(self._effects),
             steps=self._steps, tool_calls=self._tool_calls,
             strategy_steps=self._strategy_steps, elapsed_ms=elapsed_ms(self._started),
@@ -424,6 +432,7 @@ class Run:
 
     def _decide_with(self, model: Model, feedback, include_tools) -> Action:
         harness = self._harness
+        self._boundary = "model"
         self.control.check()
         if self._steps >= harness.limits.steps:
             raise RunStopped("step_limit")
@@ -488,7 +497,9 @@ class Run:
         try:
             streaming = getattr(model, "decide_stream", None)
             if streaming is not None and getattr(model, "stream", False) is True:
-                decision = streaming(context, self.control.delta)
+                def forward(text):
+                    self.control.delta(text, origin={"run_id":self.run_id,"step":step,"model":model.name})
+                decision = streaming(context, forward)
             else:
                 decision = model.decide(context)
         except ModelFailure as error:
@@ -529,7 +540,10 @@ class Run:
             cached_input_tokens=raw.cached_input_tokens,
             elapsed_ms=elapsed_ms(started),
         )
-        if not isinstance(action, (ToolCall, Reply)):
+        if isinstance(action, ToolBatch) and not isinstance(self._harness.loop, ToolLoop):
+            self.emit("model_failed", step=step, code="batch_requires_tool_loop")
+            raise RunStopped("model_error")
+        if not isinstance(action, (ToolCall, ToolBatch, Reply)):
             self.emit("model_failed", step=step, code="invalid_action")
             raise RunStopped("model_error")
         return action
@@ -571,6 +585,7 @@ class Run:
         self._tool_actions += 1
 
     def call_tool(self, call: ToolCall) -> Observation:
+        self._boundary = 'tool'
         self.control.check()
         if self._recover_tool is None:
             self._charge_action()
@@ -579,6 +594,9 @@ class Run:
             if extension.after_tool is not None:
                 observation = extension.after_tool(observation)
                 self.emit("extension_applied", step=self._steps, point="after_tool", name=extension.name)
+        if call.call_id:
+            observation = LinkedObservation(observation.tool, observation.result, observation.failure,
+                                            call.call_id, call.name, deepcopy(call.arguments))
         self._append_history(observation)
         return observation
 

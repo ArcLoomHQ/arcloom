@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol, Union
 
-from .contracts import Reply, ToolCall
+from .contracts import Reply, ToolCall, ToolBatch
 from .strategies import Stage
 
 if TYPE_CHECKING:
@@ -24,6 +24,10 @@ class ToolLoop:
     def step(self, session: Run, stage: Stage) -> Union[Stage, Reply]:
         """Make a single decision so the tool loop can participate in a composition."""
         action = session.decide()
+        if isinstance(action, ToolBatch):
+            for call in action.calls:
+                session.call_tool(call)
+            return Stage("observe")
         if isinstance(action, ToolCall):
             session.call_tool(action)
             return Stage("observe")

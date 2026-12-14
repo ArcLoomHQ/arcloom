@@ -20,6 +20,18 @@ class Task:
 class ToolCall:
     name: str
     arguments: Mapping[str, object]
+    call_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ToolBatch:
+    """A single decision proposing a bounded ordered group of named calls."""
+    calls: tuple[ToolCall, ...]
+
+    def __post_init__(self):
+        ids = tuple(c.call_id for c in self.calls)
+        if not 1 <= len(ids) <= 64 or not all(isinstance(x, str) and x.strip() for x in ids) or len(set(ids)) != len(ids):
+            raise ValueError("Expected distinct call IDs")
 
 
 @dataclass(frozen=True)
@@ -28,7 +40,7 @@ class Reply:
     status: Literal["completed", "needs_input", "failed"] = "completed"
 
 
-Action = Union[ToolCall, Reply]
+Action = Union[ToolCall, ToolBatch, Reply]
 
 
 @dataclass(frozen=True)
@@ -109,6 +121,13 @@ class Observation:
     tool: str
     result: Optional[Mapping[str, object]] = None
     failure: Optional[Failure] = None
+
+
+@dataclass(frozen=True)
+class LinkedObservation(Observation):
+    call_id: str = ""
+    requested_tool: str = ""
+    arguments: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
