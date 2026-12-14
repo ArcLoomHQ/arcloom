@@ -20,6 +20,7 @@ from .contracts import (
     ToolInvocation, ToolBatch, LinkedObservation,
 )
 from .control import activate, Delegation, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
+from .quota import reserve
 from .loops import AgentLoop, ToolLoop
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
 from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
@@ -384,6 +385,8 @@ class Run:
             steps=self._steps, tool_calls=self._tool_calls,
             strategy_steps=self._strategy_steps, elapsed_ms=elapsed_ms(self._started),
             tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
+            **({"quota": {key: value for key, value in self.control.account.report().items()
+                          if key != "services"}} if self.control.account and self._root is self else {}),
         )
 
     def finish(self, status: str, answer: Optional[str] = None) -> RunResult:
@@ -490,28 +493,31 @@ class Run:
         if self.control.authorize and not self.control.authorize("model", model.name):
             raise RunStopped("model_forbidden")
         self.control.check()
-        self._tree.charge_model()
-        self._steps = step
-        if self._root._on_checkpoint is not None:
-            self.emit("model_dispatched", model=model.name, step=step)
-        try:
-            streaming = getattr(model, "decide_stream", None)
-            if streaming is not None and getattr(model, "stream", False) is True:
-                def forward(text):
-                    self.control.delta(text, origin={"run_id":self.run_id,"step":step,"model":model.name})
-                decision = streaming(context, forward)
-            else:
-                decision = model.decide(context)
-        except ModelFailure as error:
-            self._tree.settle(None, None)
-            self.emit("model_failed", model=model.name, step=step, code=str(error), elapsed_ms=elapsed_ms(started))
-            self.control.check()
-            raise RunStopped("model_error") from error
-        except BaseException as error:
-            self._tree.settle(None, None)
-            self.emit("model_interrupted", model=model.name, step=step, code=type(error).__name__,
-                      elapsed_ms=elapsed_ms(started))
-            raise
+        with reserve("model", model.name) as ticket:
+            self._tree.charge_model()
+            self._steps = step
+            if self._root._on_checkpoint is not None:
+                self.emit("model_dispatched", model=model.name, step=step)
+            try:
+                ticket.dispatch()
+                streaming = getattr(model, "decide_stream", None)
+                if streaming is not None and getattr(model, "stream", False) is True:
+                    def forward(text):
+                        self.control.delta(text, origin={"run_id":self.run_id,"step":step,"model":model.name})
+                    decision = streaming(context, forward)
+                else:
+                    decision = model.decide(context)
+            except ModelFailure as error:
+                self._tree.settle(None, None)
+                self.emit("model_failed", model=model.name, step=step, code=str(error), elapsed_ms=elapsed_ms(started))
+                self.control.check()
+                raise RunStopped("model_error") from error
+            except BaseException as error:
+                self._tree.settle(None, None)
+                self.emit("model_interrupted", model=model.name, step=step, code=type(error).__name__,
+                          elapsed_ms=elapsed_ms(started))
+                raise
+            ticket.usage(decision.input_tokens, decision.output_tokens)
         self._tree.settle(decision.input_tokens, decision.output_tokens)
         try:
             self.control.check()
@@ -653,53 +659,60 @@ class Run:
             invocation = ToolInvocation(self.run_id, step, attempt, operation)
             self._tree.check_tool()
             self.emit("tool_started", step=step, tool=call.name, attempt=attempt, fields=sorted(call.arguments))
+            invoked = False
             try:
-                self.control.check()
-                if self.control.authorize and not self.control.authorize("tool", deepcopy(call)):
-                    self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
-                              code="tool_forbidden")
-                    return Observation(call.name, failure=Failure("tool_forbidden"))
-                if attempt == 1 and self.control.admit and not self.control.admit(deepcopy(call)):
-                    self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
-                              code="approval_required")
-                    return Observation(call.name, failure=Failure("approval_required"))
-                self._tree.charge_tool()
+                # Admission precedes one-use approvals and side effects.
+                with reserve("tool", call.name) as ticket:
+                    self.control.check()
+                    if self.control.authorize and not self.control.authorize("tool", deepcopy(call)):
+                        self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
+                                  code="tool_forbidden")
+                        return Observation(call.name, failure=Failure("tool_forbidden"))
+                    if attempt == 1 and self.control.admit and not self.control.admit(deepcopy(call)):
+                        self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
+                                  code="approval_required")
+                        return Observation(call.name, failure=Failure("approval_required"))
+                    self._tree.charge_tool()
+                    ticket.dispatch()
+                    invoked = True
+                    self._tool_calls += 1
+                    if self._root._on_checkpoint is not None:
+                        self.emit("tool_dispatched", tool=call.name, step=step, attempt=attempt)
+                    receipt = None
+                    if operation:
+                        receipt = {"tool": call.name, "operation": operation, "status": "unknown"}
+                        self._effects.append(receipt)
+                    try:
+                        result = dict(harness.executor.invoke(tool, deepcopy(dict(call.arguments)), invocation))
+                        if tool.validate_output is not None and not tool.validate_output(deepcopy(result)):
+                            raise ToolFailure("invalid_tool_result")
+                    except ToolFailure as error:
+                        failure = error.failure
+                        self.emit(
+                            "tool_failed", step=step, tool=call.name, attempt=attempt,
+                            code=failure.code, retryable=failure.retryable, elapsed_ms=elapsed_ms(started),
+                        )
+                        if (attempt == harness.limits.tool_attempts or tool.effect == "write" or
+                                not failure.retryable or not harness.retry_policy.should_retry(failure, attempt)):
+                            return Observation(call.name, failure=failure)
+                        self.emit("tool_retrying", step=step, tool=call.name, attempt=attempt, code=failure.code)
+                    except BaseException as error:
+                        self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=True,
+                                  code=type(error).__name__)
+                        raise
+                    else:
+                        if receipt:
+                            receipt["status"] = "acknowledged"
+                        self.emit(
+                            "tool_completed", step=step, tool=call.name, attempt=attempt,
+                            fields=sorted(result), elapsed_ms=elapsed_ms(started),
+                        )
+                        return Observation(call.name, result=result)
             except RunStopped as error:
-                self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False, code=str(error))
+                if not invoked:
+                    self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt,
+                              invoked=False, code=str(error))
                 raise
-            self._tool_calls += 1
-            if self._root._on_checkpoint is not None:
-                self.emit("tool_dispatched", tool=call.name, step=step, attempt=attempt)
-            receipt = None
-            if operation:
-                receipt = {"tool": call.name, "operation": operation, "status": "unknown"}
-                self._effects.append(receipt)
-            try:
-                result = dict(harness.executor.invoke(tool, deepcopy(dict(call.arguments)), invocation))
-                if tool.validate_output is not None and not tool.validate_output(deepcopy(result)):
-                    raise ToolFailure("invalid_tool_result")
-            except ToolFailure as error:
-                failure = error.failure
-                self.emit(
-                    "tool_failed", step=step, tool=call.name, attempt=attempt,
-                    code=failure.code, retryable=failure.retryable, elapsed_ms=elapsed_ms(started),
-                )
-                if (attempt == harness.limits.tool_attempts or tool.effect == "write" or
-                        not failure.retryable or not harness.retry_policy.should_retry(failure, attempt)):
-                    return Observation(call.name, failure=failure)
-                self.emit("tool_retrying", step=step, tool=call.name, attempt=attempt, code=failure.code)
-            except BaseException as error:
-                self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=True,
-                          code=type(error).__name__)
-                raise
-            else:
-                if receipt:
-                    receipt["status"] = "acknowledged"
-                self.emit(
-                    "tool_completed", step=step, tool=call.name, attempt=attempt,
-                    fields=sorted(result), elapsed_ms=elapsed_ms(started),
-                )
-                return Observation(call.name, result=result)
         raise AssertionError("Positive tool-attempt limit guarantees a result.")
 
     def check_finish(self, reply: Reply) -> bool:

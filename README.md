@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.9](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.10](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -145,6 +145,12 @@ assert events[-1].run_id == result.run_id
 - 模型可提供 candidates(task) 和 retryable(error)。每次切换都重新执行上下文准备，按实际选择的渲染器核算，分别消耗模型步数。见 [arcloom-router](https://github.com/ArcLoomHQ/arcloom-router)。
 - `Run.step_child` 推进一步策略，沿用本次运行。`Run.delegate(child_profile, task)` 创建独立运行。也可把 `Delegation(profile, make_task, project)` 用作工具处理器。make_task 接收参数和调用记录，project 将子结果裁成必要证据。默认只开放一层同步委派，根配置需显式 TreeLimits，子配置需显式 allow。max_depth 可提高深度，同一父链拒绝重复 Profile 名称。Run.delegate_many 按输入顺序返回结果，并发分支只允许显式声明 read 且 parallel_safe 的工具。父策略需把等待中的子检查点保存在阶段数据里，再显式传给 delegate 的 resume 与 event。由父调用方决定授权边界，新运行使用独立的状态和局部 Limits，整棵树共用控制信号和 TreeLimits。实际重试也扣工具总额。辅助摘要等域外调用另计。
 - Trace 通过 run_started.parent_run_id 和 child_finished.child_run_id 关联。步骤和调用次数仍按本次运行统计，根结果的 tree_steps 和 tree_tool_calls 记录任务树累计用量。检查点新增两个累计值和 scope_key，不带组件身份的旧检查点需要先在原环境处理。权限和树额度变化时拒绝恢复。完整示例见 [馆藏包](https://github.com/ArcLoomHQ/arcloom-library)。
+
+### 共享配额
+
+通过 `RunControl(account=ledger.account(tenant, user, run))` 绑定可信身份。同一计费窗口共享一个 `arcloom.quota.Ledger`，三个层级各用 `Limit(tokens, cost, parallel, seconds)`。`rates` 按 `("model", model.name)`、`("summary", name)`、`("embedding", name)` 和 `("tool", tool_name)` 注册 `Rate(tokens=上界, per_token=整数单价, fixed=固定费用)`。未登记则拒绝，包括免费工具。并发限制针对正在执行的请求，委派工具占一个名额。
+
+发送前同时预占三层余额，按回包归还差额，发送后用量不明保留整笔并累计 `unknown`。`account.report("tenant")`、`report("user")`、`report()` 分别核对三层，勿把父子报告重复相加。单价和上界由宿主根据服务契约明确给定。服务端超报时记录实际值并冻结后续请求。此实现只覆盖本进程的计费窗口，进程重启后需要外部账本。见[并发、结算和超报用例](tests/test_quota.py)。
 
 ## 测试与验证
 
