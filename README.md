@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.13](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.14](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -51,7 +51,7 @@ authorize 是可重复、无副作用的当前权限判断，模型和工具在�
 
 - 每个根任务使用新的 `RunControl`。`cancel("requested", source="ui")` 是请求，`stopped.wait(timeout)` 等待根任务清理完成，`outcome` 读取最终状态。`pause()` 在下一处可保存的策略边界或默认工具循环边界交出 `paused` 与 checkpoint。恢复用新控制对象。运行结束无法再撤回业务操作。
 - `ToolInvocation.check()` 可用于分段处理。`current_control()` 在本次执行的上下文中可读剩余秒数。自定义阻塞组件必须自行选择可中断的 I/O，不能从另一个线程安全地强停任意 Python 函数。
-- `RunControl(authorize=callback)` 接受操作类型和实际对象，授权点为 model（模型名）、tool（最终 ToolCall）、delegate（子配置与任务）、resume（检查点）。授权由应用提供。可传入 select_tools(task, specs) 选择工具名子集，调用阶段仍会核实选择范围和最终参数。工具新字段 effect 可为 read、write、idempotent，普通 write 不自动重试。validate_input 和 validate_output 返回布尔值。`RunResult.effects` 中 acknowledged 表示收到回执，unknown 要复查业务存储。操作编号在一次逻辑调用的重试间保持不变。
+- `RunControl(authorize=callback)` 接受操作类型和实际对象，授权点为 model（模型名）、tool（最终 ToolCall）、delegate（子配置与任务）、resume（检查点），受管驱动另有 service（服务键）。授权由应用提供。可传入 select_tools(task, specs) 选择工具名子集，调用阶段仍会核实选择范围和最终参数。工具新字段 effect 可为 read、write、idempotent，普通 write 不自动重试。validate_input 和 validate_output 返回布尔值。`RunResult.effects` 中 acknowledged 表示收到回执，unknown 要复查业务存储。操作编号在一次逻辑调用的重试间保持不变。
 - 新检查点包含格式号、组件指纹（可从 `host.fingerprint` 读取）、累计树用量与写入回执。旧版缺少可核验身份的检查点请先在原环境完成或显式迁移。模型、工具、策略和钩子变更必须更新公开名称或版本。运行开始前完成的外部数据变更由应用版本控制。
 - `context_built` 和 `tool_started` 标记调度意图，观察者可在这时取消。执行前终止会留下 `tool_aborted(invoked=False)`。模型调用后的取消记录 `model_interrupted` 及已知用量。TreeLimits.tokens 在下一次请求前阻止继续花费，单次费用仍可能越过阈值，不能代替外部计费硬上限。
 
@@ -162,7 +162,7 @@ assert events[-1].run_id == result.run_id
 
 ### 从 0.1.12 升级 · 执行驱动
 
-保留 `Profile.build().run(Task)`、`loop=`、`strategy=` 和原导入路径。包根按需解析公开对象。仅导入 `arcloom.contracts` 不会加载执行器。发行包版本为 0.1.13，运行事件的宿主标记为 `arcloom@10`，插件 API 仍为 1。
+保留 `Profile.build().run(Task)`、`loop=`、`strategy=` 和原导入路径。包根按需解析公开对象。仅导入 `arcloom.contracts` 不会加载执行器。该版发行包为 0.1.13，运行事件的宿主标记为 `arcloom@10`，插件 API 仍为 1。
 
 在驱动类或实例上放置可选的 `driver_capabilities`。旧实现默认仅接收单个动作。下面是一个处理批次的策略。每个请求都经过 `session.call_tool`，按实际权限与剩余额度单独检查。
 
@@ -192,6 +192,45 @@ class Ordered:
 - 已配置的结束检查对直接循环的返回值也生效。与受管策略不同，直接循环拒绝后返回 `failed` 和空答复，避免重跑副作用。循环可继续主动调用 `check_finish`。相同调度中未改变的答复及证据复用一次检查结论。再次调用模型、工具或子步骤，或更换答复后会重新检查。证据无法复制时保守复查。检查器应当无副作用。
 
 参阅[第三方与嵌套驱动测试](tests/test_drivers.py)、[交付检查](tests/test_delivery.py)及[导入兼容性](tests/test_imports.py)。
+
+### 从 0.1.13 升级 · 只接收数据的驱动
+
+原有 `step(run, stage)` 仍可用。只需决定下一步的同步驱动可改写成 `advance(view)`，由 [Managed](src/arcloom/managed.py) 负责服务调用、等待与交付。下面把快速开始中的去空格操作交给一个宿主服务。
+
+```python
+from arcloom import Managed, Profile, RunControl
+from arcloom.contracts import Task
+from arcloom.managed import Service
+from arcloom.ports import Call, Driver, Finish, Value
+
+KEY = "text.trim@1"
+
+def advance(view):
+    if view.phase == "start":
+        return Call(KEY, view.request, "ready")
+    return Finish(view.previous.text)
+
+def deliver(run, view, answer):
+    return view.phase == "ready" and answer == run.task.request.strip()
+
+driver = Driver("trim", "1", (KEY,), (), advance)
+service = Service(KEY, lambda run, text: Value("clean", text.strip()))
+strategy = Managed(driver, [service], scope="demo-user", policy="trim-v1", deliver=deliver)
+control = RunControl(authorize=lambda kind, key: (kind, key) == ("service", KEY))
+result = Profile("demo", strategy=strategy).build().run(Task("one", "  hello  "), control=control)
+print(result.answer, result.strategy_steps, result.steps, result.tool_calls)
+```
+
+```text
+hello 2 0 0
+```
+
+第一次调度发出 `Call`，第二次收到 `Value` 并提出 `Finish`。未授权会得到 `service_denied`。服务内部使用 `run.decide()`、`run.call_tool(...)` 时还要单独授权模型或工具，并照常计数。服务授权会多次复查，应保持无副作用。`deliver(run, view, answer)` 必须明确返回 `True`，否则以 `delivery_denied` 停止。配置的结束检查仍会执行。
+
+- [驱动契约](src/arcloom/ports.py) 的 API 主版本是 1。可把模块中的 `Driver` 实例登记为 `[project.entry-points."arcloom.drivers"]` 下的 `trim = "my_package:driver"`，宿主可用 `Managed("trim", ...)` 选择已审核的入口。旧的 `arcloom.strategies` 仍提供完整策略。
+- `View` 含 `request`、`phase`、`previous` 和 `signal`。默认请求为 `task.request`，可用 `project(task) -> str` 缩减。结果会进入检查点，敏感正文优先换成版本引用。每次 `advance` 使用空的 Python 上下文，无法从宿主继承 `current_control()`。同进程包仍能执行 Python 代码，只安装受信实现。
+- 使用 `Wait(signal, then)` 时，驱动声明 `signals`，宿主提供 `allowed_signals` 和 `verify(run, origin, previous, signal)`。恢复需授权 `resume`。宿主要用可信记录核验原等待运行、任务与版本，只有核验通过的信号名会出现在唤醒那一步。匹配失败见 [恢复测试](tests/test_managed_resume.py)。
+- `scope` 来自宿主确认的身份范围，`policy` 标记宿主规则版本。更改投影或核验逻辑时更新 `policy`，更改服务或驱动时更新各自版本。绑定摘要用于检查恢复兼容性，检查点仍需保存在可信存储中。参阅[授权与上下文测试](tests/test_managed.py)。
 
 ## 测试与验证
 
