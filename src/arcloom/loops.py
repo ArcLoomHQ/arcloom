@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, Union
 
 from .contracts import Reply, ToolCall, ToolBatch
+from .drivers import DriverCapabilities
 from .strategies import Stage
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ class AgentLoop(Protocol):
 
 class ToolLoop:
     name = "tool-loop@1"
+    driver_capabilities = DriverCapabilities(tool_batches=True, step_checkpoints=True)
 
     def step(self, session: Run, stage: Stage) -> Union[Stage, Reply]:
         """Make a single decision so the tool loop can participate in a composition."""
@@ -36,14 +38,30 @@ class ToolLoop:
     def run(self, session: Run) -> Reply:
         stage = Stage("start")
         while True:
-            session.control.check()
-            if session.control.pausing:
-                from .control import RunStopped
-                session._waiting = session._point(self.name, stage)
-                session.emit("run_paused", stage=stage.name)
-                raise RunStopped("paused")
+            session.loop_boundary(stage)
             outcome = self.step(session, stage)
             if isinstance(outcome, Stage):
                 stage = outcome
             elif session.check_finish(outcome):
                 return outcome
+
+
+def default_loop(model) -> AgentLoop:
+    """Select the bundled loop for a profile with no explicit driver."""
+    if model is None:
+        raise ValueError("The default tool loop requires a model.")
+    return ToolLoop()
+
+
+# Metadata for the original wire identity, never used to select a driver.
+_ORIGINAL_CONTRACTS = {
+    ("arcloom.loops", "ToolLoop", "tool-loop@1", ""):
+        DriverCapabilities(tool_batches=True, step_checkpoints=True),
+}
+
+
+def driver_stamp(tag, features: DriverCapabilities):
+    """Preserve 0.1.12 identities until the declared driver semantics change."""
+    if features == _ORIGINAL_CONTRACTS.get(tuple(tag), DriverCapabilities()):
+        return None
+    return ["driver@1", features.tool_batches, features.step_checkpoints]

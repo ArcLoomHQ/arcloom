@@ -21,7 +21,8 @@ from .contracts import (
 )
 from .control import activate, measure_attempt, Delegation, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
 from .quota import reserve
-from .loops import AgentLoop, ToolLoop
+from .drivers import capabilities_of
+from .loops import AgentLoop, default_loop, driver_stamp
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
 from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
 from .strategies import ExecutionStrategy, Stage, StrategySelection, resolve_strategy
@@ -76,9 +77,7 @@ class Harness:
         if loop is not None and strategy is not None:
             raise ValueError("Choose either loop or strategy for this run.")
         if loop is None and strategy is None:
-            if model is None:
-                raise ValueError("The default tool loop requires a model.")
-            loop = ToolLoop()
+            loop = default_loop(model)
         if not isinstance(access, ToolAccess):
             raise TypeError("Expected ToolAccess")
         if tree_limits is not None and not isinstance(tree_limits, TreeLimits):
@@ -88,6 +87,8 @@ class Harness:
         self.scope_key = "" if tree_limits is None and access == ToolAccess() else repr((access, tree_limits))
         self.loop = loop
         self.strategy = resolve_strategy(strategy) if strategy is not None else None
+        driver = self.strategy if self.strategy is not None else self.loop
+        self.driver_capabilities = capabilities_of(driver)
         self.model = model
         self.tools = {tool.spec.name: tool for tool in tools}
         if len(self.tools) != len(tools):
@@ -122,6 +123,10 @@ class Harness:
             self.executor, self.state_store, self.retry_policy, *self.finish_checks, *self.extensions,
         )], [(tool.spec.name, tool.version, tool.effect, repr(tool.spec)) for tool in self.tools.values()],
             [(p.name, p.version, p.api_version, p.provides, p.requires) for p in self.plugins]]
+        driver = self.strategy if self.strategy is not None else self.loop
+        stamp = driver_stamp(tag(driver), self.driver_capabilities)
+        if stamp is not None:
+            parts.append(stamp)
         return sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
     def run(
@@ -160,7 +165,8 @@ class Harness:
         matching event kind for a waiting stage. Incompatible inputs raise ValueError.
         """
         driver = self.strategy
-        if isinstance(self.loop, ToolLoop) and (resume is not None or on_checkpoint is not None):
+        if (driver is None and self.driver_capabilities.step_checkpoints
+                and (resume is not None or on_checkpoint is not None)):
             driver = self.loop
         if resume is not None:
             if resume.format_version != 2 or not resume.identity or resume.identity != self._identity():
@@ -190,6 +196,8 @@ class Harness:
             finish_checks=[check.name for check in self.finish_checks],
             loop=self.loop.name if driver is None else None,
             strategy=driver.name if driver is not None else None,
+            tool_batches=self.driver_capabilities.tool_batches,
+            checkpoint_mode="step" if driver is not None or self.driver_capabilities.step_checkpoints else "entry",
             state_store=self.state_store.name, executor=self.executor.name,
             extensions=[extension.name for extension in self.extensions],
             plugins=[
@@ -211,14 +219,14 @@ class Harness:
             with _Lifetime(session) as lifetime:
                 if self.plugins:
                     session._mount_plugins(lifetime)
-                if driver is None and session.control.pausing and not isinstance(self.loop, ToolLoop):
-                    raise ValueError("This loop does not provide a safe pause boundary")
                 if driver is not None:
                     reply = session._drive(driver, resume)
                 else:
                     assert self.loop is not None
                     if on_checkpoint is not None:
                         on_checkpoint(session._point(self.loop.name, Stage("start")))
+                    if session.control.pausing:
+                        session.loop_boundary(Stage("start"))
                     reply = self.loop.run(session)
                 session.control.check()
         except RunStopped as stopped:
@@ -243,6 +251,7 @@ class Run:
     ) -> None:
         self.control = control if control is not None else RunControl()
         self._harness = harness
+        self._active_capabilities = harness.driver_capabilities
         self.run_id = uuid4().hex
         self.task = task
         self.event = event
@@ -283,6 +292,25 @@ class Run:
             scope_key=self._harness.scope_key, tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
         )
 
+    def loop_boundary(self, stage: Stage) -> None:
+        """Check cancellation and acknowledge a pending pause in a direct loop.
+
+        A loop declaring step_checkpoints calls this before each safe step.
+        On resume the host calls step with the saved stage instead of run.
+        """
+        self.control.check()
+        if not self.control.pausing:
+            return
+        loop = self._harness.loop
+        if loop is None or self._path or not self._active_capabilities.step_checkpoints:
+            raise ValueError("This loop does not provide a safe pause boundary")
+        self._pause(self._point(loop.name, stage))
+
+    def _pause(self, point: Checkpoint) -> None:
+        self._waiting = point
+        self.emit("run_paused", stage=point.stage.name)
+        raise RunStopped("paused")
+
     def _drive(self, strategy: ExecutionStrategy, resume: Optional[Checkpoint]) -> Reply:
         stage = Stage("start") if resume is None else replace(resume.stage, wait_for=None)
         while True:
@@ -296,9 +324,7 @@ class Run:
                     self.emit("run_waiting", stage=stage.name, wait_for=stage.wait_for)
                     raise RunStopped("waiting")
                 if self.control.pausing:
-                    self._waiting = point
-                    self.emit("run_paused", stage=stage.name)
-                    raise RunStopped("paused")
+                    self._pause(point)
             outcome = self._dispatch(strategy, stage)
             if isinstance(outcome, Stage):
                 stage = outcome
@@ -313,7 +339,7 @@ class Run:
         self._strategy_steps += 1
         self.emit(
             "strategy_step", strategy_step=self._strategy_steps, strategy=strategy.name,
-            stage=stage.name,
+            stage=stage.name, tool_batches=self._active_capabilities.tool_batches,
         )
         self.control.check()
         outcome = strategy.step(self, stage)
@@ -335,14 +361,16 @@ class Run:
             raise ValueError("A child needs a text request and a non-empty trace slot.")
         if type(history_start) is not int or not 0 <= history_start <= len(self.state.history):
             raise ValueError("Child history_start must be a valid offset in the parent's history.")
-        parent = self.task, self._path, self._history_start
+        child_capabilities = capabilities_of(strategy)
+        parent = self.task, self._path, self._history_start, self._active_capabilities
         self.task = replace(self.task, request=request)
+        self._active_capabilities = child_capabilities
         self._path += (slot,)
         self._history_start += history_start
         try:
             return self._dispatch(strategy, stage)
         finally:
-            self.task, self._path, self._history_start = parent
+            self.task, self._path, self._history_start, self._active_capabilities = parent
 
     def _mount_plugins(self, lifetime: ExitStack) -> None:
         mount_plugins(self._harness.plugins, self._components, lifetime)
@@ -552,19 +580,18 @@ class Run:
                       input_tokens=raw.input_tokens, output_tokens=raw.output_tokens,
                       cached_input_tokens=raw.cached_input_tokens, elapsed_ms=elapsed_ms(started))
             raise
-        self.emit(
-            "model_decided", model=model.name, step=step, **transport, action=type(action).__name__,
-            tool=action.name if isinstance(action, ToolCall) else None,
-            input_tokens=raw.input_tokens, output_tokens=raw.output_tokens,
-            cached_input_tokens=raw.cached_input_tokens,
-            elapsed_ms=elapsed_ms(started),
-        )
-        if isinstance(action, ToolBatch) and not isinstance(self._harness.loop, ToolLoop):
-            self.emit("model_failed", step=step, code="batch_requires_tool_loop")
+        usage = dict(model=model.name, step=step, input_tokens=raw.input_tokens,
+                     output_tokens=raw.output_tokens, cached_input_tokens=raw.cached_input_tokens,
+                     elapsed_ms=elapsed_ms(started), **transport)
+        if isinstance(action, ToolBatch) and not self._active_capabilities.tool_batches:
+            # Keep the established error code. Each physical attempt has one outcome.
+            self.emit("model_failed", code="batch_requires_tool_loop", **usage)
             raise RunStopped("model_error")
         if not isinstance(action, (ToolCall, ToolBatch, Reply)):
-            self.emit("model_failed", step=step, code="invalid_action")
+            self.emit("model_failed", code="invalid_action", **usage)
             raise RunStopped("model_error")
+        self.emit("model_decided", action=type(action).__name__,
+                  tool=action.name if isinstance(action, ToolCall) else None, **usage)
         return action
 
     def delegate_many(self, branches, *, workers=4):
