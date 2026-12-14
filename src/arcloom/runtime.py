@@ -228,6 +228,10 @@ class Harness:
                     if session.control.pausing:
                         session.loop_boundary(Stage("start"))
                     reply = self.loop.run(session)
+                    if not session._accept_delivery(reply):
+                        # Re-entering a run-only driver may duplicate a write.
+                        session.control.check()
+                        raise RunStopped("failed")
                 session.control.check()
         except RunStopped as stopped:
             return session.finish(str(stopped))
@@ -252,6 +256,7 @@ class Run:
         self.control = control if control is not None else RunControl()
         self._harness = harness
         self._active_capabilities = harness.driver_capabilities
+        self._checked: Optional[tuple[Reply, bool, Optional[State]]] = None
         self.run_id = uuid4().hex
         self.task = task
         self.event = event
@@ -328,10 +333,11 @@ class Run:
             outcome = self._dispatch(strategy, stage)
             if isinstance(outcome, Stage):
                 stage = outcome
-            elif self.check_finish(outcome):
+            elif self._accept_delivery(outcome):
                 return outcome
 
     def _dispatch(self, strategy: ExecutionStrategy, stage: Stage) -> Union[Stage, Reply]:
+        self._checked = None
         self._boundary = 'strategy'
         self.control.check()
         if self._strategy_steps >= self._harness.limits.strategy_steps:
@@ -445,6 +451,7 @@ class Run:
 
         The strategy still decides whether to execute a returned tool request.
         """
+        self._checked = None
         harness = self._harness
         self.control.check()
         if harness.model is None:
@@ -608,6 +615,7 @@ class Run:
 
     def delegate(self, profile, task: Task, *, resume=None, event=None, _parallel=False) -> RunResult:
         """Run one synchronous child with independent state and an explicit tool scope."""
+        self._checked = None
         self.control.check()
         if self._tree.limits is None or profile.access.allow is None:
             raise ToolFailure("delegation_scope_required")
@@ -631,6 +639,7 @@ class Run:
         self._tool_actions += 1
 
     def call_tool(self, call: ToolCall) -> Observation:
+        self._checked = None
         self._boundary = 'tool'
         self.control.check()
         if self._recover_tool is None:
@@ -755,9 +764,41 @@ class Run:
                 raise
         raise AssertionError("Positive tool-attempt limit guarantees a result.")
 
-    def check_finish(self, reply: Reply) -> bool:
+    def _accept_delivery(self, reply: Reply) -> bool:
+        """Consume an explicit verdict once, in the same run and dispatch only."""
         self.control.check()
+        if not isinstance(reply, Reply):
+            raise TypeError("A loop must return a Reply")
+        checked, self._checked = self._checked, None
+        if not self._components.finish_checks:
+            return True
+        if checked is not None and checked[0] == reply:
+            if not checked[1]:
+                return False
+            if checked[2] is not None and checked[2] == self.state:
+                return True
+        return self._check_reply(self.state, reply)
+
+    def check_finish(self, reply: Reply) -> bool:
+        """Check explicitly from a driver. No new dispatch may reuse this verdict."""
+        self.control.check()
+        self._checked = None
+        if not self._components.finish_checks:
+            return True
         state = self.state
+        # Frozen observations can still contain mutable result dictionaries.
+        # Only an explicit, root-level check can be reused at handoff.
+        try:
+            snapshot = deepcopy(state) if not self._path else None
+        except (TypeError, ValueError, RecursionError):
+            # An opaque tool value may not support copying. Recheck on return.
+            snapshot = None
+        accepted = self._check_reply(state, reply)
+        if not self._path:
+            self._checked = (reply, accepted, snapshot if accepted else None)
+        return accepted
+
+    def _check_reply(self, state: State, reply: Reply) -> bool:
         for check in self._components.finish_checks:
             feedback = check.check(state, reply)
             self.emit("finish_checked", step=self._steps, check=check.name, accepted=feedback is None)
