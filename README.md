@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.14](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.15](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -231,6 +231,54 @@ hello 2 0 0
 - `View` 含 `request`、`phase`、`previous` 和 `signal`。默认请求为 `task.request`，可用 `project(task) -> str` 缩减。结果会进入检查点，敏感正文优先换成版本引用。每次 `advance` 使用空的 Python 上下文，无法从宿主继承 `current_control()`。同进程包仍能执行 Python 代码，只安装受信实现。
 - 使用 `Wait(signal, then)` 时，驱动声明 `signals`，宿主提供 `allowed_signals` 和 `verify(run, origin, previous, signal)`。恢复需授权 `resume`。宿主要用可信记录核验原等待运行、任务与版本，只有核验通过的信号名会出现在唤醒那一步。匹配失败见 [恢复测试](tests/test_managed_resume.py)。
 - `scope` 来自宿主确认的身份范围，`policy` 标记宿主规则版本。更改投影或核验逻辑时更新 `policy`，更改服务或驱动时更新各自版本。绑定摘要用于检查恢复兼容性，检查点仍需保存在可信存储中。参阅[授权与上下文测试](tests/test_managed.py)。
+
+### 从 0.1.14 升级 · 跨业务复用宿主默认配置
+
+多份 `Profile` 可以共用一组 [Defaults](src/arcloom/host.py)。`bind` 返回新的配置，只填入空着的 `context_builder`、`context_policy`、`executor` 和 `state_store`。原配置的显式选择始终优先。下例让两个业务共用一个记录工具名称的执行器。
+
+```python
+from arcloom import Profile
+from arcloom.contracts import Reply, Task, Tool, ToolCall, ToolSpec
+from arcloom.host import Defaults
+from arcloom.services import LocalExecutor
+
+class Logged(LocalExecutor):
+    name = "logged@1"
+
+    def invoke(self, tool, arguments, invocation):
+        print("invoke", tool.spec.name)
+        return super().invoke(tool, arguments, invocation)
+
+class Read:
+    name = "read@1"
+
+    def step(self, run, stage):
+        item = run.call_tool(ToolCall("lookup", {}))
+        if item.failure:
+            return Reply(item.failure.code, "failed")
+        return Reply(item.result["ref"])
+
+def app(name, ref):
+    tool = Tool(ToolSpec("lookup", "", ()), "1", lambda args, inv: {"ref": ref}, effect="read")
+    return Profile(name, strategy=Read(), tools=(tool,))
+
+defaults = Defaults(executor=Logged())
+for profile in (app("orders", "S-1"), app("policies", "TR-01@3")):
+    result = defaults.bind(profile).build().run(Task(profile.name, "lookup"))
+    print(profile.name, result.answer, result.steps, result.tool_calls)
+```
+
+```text
+invoke lookup
+orders S-1 0 1
+invoke lookup
+policies TR-01@3 0 1
+```
+
+- 在创建会话、工作进程或评测前调用 `bind`，把返回的配置交给调用方。共享实例应可重入，`state_store` 传入按运行创建存储的工厂。每个子配置也要独立绑定。默认配置不提供权限强制执行，强制规则应由应用核验并在最终调用时授权。
+- 没有配置模型时仍可离线运行。选择路由时把已审核的路由器显式交给 `model=`。每次尝试独立构建上下文并计费。上下文钩子和策略提供的工具名称会与本次已注册且可见的集合取交集。需要新增工具时先用 `tools=` 或插件注册。
+- `run_started.harness` 现为 `arcloom@11`。原有策略、`arcloom.quota.reserve`、工具目录、旧组件类型路径和 `Profile.build().run(Task)` 保持可用。组件的实际实现及版本参与指纹，修改后需重建装配锁并复核兼容性。默认组件仍随一个标准库内核 wheel 分发。
+- 参阅[装配测试](tests/test_host.py)、[路由与执行回归](tests/test_adapters.py)和[外部计费测试](tests/test_external_account.py)。
 
 ## 测试与验证
 
