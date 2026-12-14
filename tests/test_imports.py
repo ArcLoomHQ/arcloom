@@ -25,6 +25,15 @@ modules = sorted(n for n in sys.modules if n.startswith('arcloom.'))
 assert modules == ['arcloom.contracts'], modules
 """)
 
+    def test_driver_author_needs_only_the_port_types(self):
+        self.check_fresh("""
+import sys
+from arcloom.ports import Call, Driver, Finish, Value, View, Wait
+assert sorted(n for n in sys.modules if n.startswith('arcloom.')) == ['arcloom.ports']
+driver = Driver('direct', '1', (), (), lambda view: Finish(view.request))
+assert driver.advance(View('demo', 'start')).answer == 'demo'
+""")
+
     def test_symbol_lookup_and_introspection_are_lazy(self):
         self.check_fresh("""
 import sys
