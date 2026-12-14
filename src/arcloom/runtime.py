@@ -13,6 +13,7 @@ from time import perf_counter
 from typing import Callable, Mapping, Optional, Union
 from uuid import uuid4
 
+from . import _adapters
 from .contracts import (
     Action, Checkpoint, ContextBuilder, ContextOverflow, ContextPolicy, Failure, Feedback, FinishCheck,
     HistoryEntry, Limits, Model, ModelFailure,
@@ -29,7 +30,7 @@ from .services import Extension, StateStoreFactory, ToolExecutor
 from .strategies import ExecutionStrategy, Stage, StrategySelection
 from .trace import TraceEvent
 
-HARNESS_VERSION = "arcloom@10"
+HARNESS_VERSION = "arcloom@11"
 ToolRecovery = Callable[[Tool, Mapping[str, object]], Optional[Mapping[str, object]]]
 
 
@@ -452,30 +453,17 @@ class Run:
         self.control.check()
         if harness.model is None:
             raise ValueError("Run.decide requires a model in the profile.")
-        router = harness.model
-        if getattr(type(router), "candidates", None) is None:
-            return self._decide_with(router, feedback, include_tools)
-        candidates = tuple(router.candidates(self.task))
-        if not candidates:
-            raise RunStopped("no_eligible_model")
-        for index, model in enumerate(candidates):
-            try:
-                outcome = self._decide_with(model, feedback, include_tools)
-                if hasattr(router, "record"):
-                    router.record(model, None)
-                return outcome
-            except RunStopped as error:
-                cause = error.__cause__
-                if isinstance(cause, ModelFailure) and hasattr(router, "record"):
-                    router.record(model, cause)
-                if (not isinstance(cause, ModelFailure) or index + 1 >= len(candidates)
-                        or not router.retryable(cause)):
-                    raise
-                delay = router.delay(index) if hasattr(router, "delay") else 0
-                self.emit("model_fallback", previous=model.name, next=candidates[index + 1].name, delay=delay)
-                if delay:
-                    self.control.wait(delay)
-        raise AssertionError("No model decision")
+
+        def fallback(previous, following, delay):
+            self.control.check()
+            self.emit("model_fallback", previous=previous, next=following, delay=delay)
+            if delay:
+                self.control.wait(delay)
+
+        def attempt(model):
+            return self._decide_with(model, feedback, include_tools)
+
+        return _adapters.route(harness.model, self.task, attempt, fallback)
 
     def _decide_with(self, model: Model, feedback, include_tools) -> Action:
         harness = self._harness
@@ -494,29 +482,17 @@ class Run:
                 raise ValueError("Tool selection must be a subset of visible tools")
             self._selected_tools = frozenset(selected)
             specs = tuple(spec for spec in specs if spec.name in self._selected_tools)
-        context = harness.context_builder(self.state, specs)
-        if feedback is not None:
-            context = replace(context, history=context.history + (feedback,))
-        for extension in self._components.extensions:
-            if extension.before_model is not None:
-                context = extension.before_model(context)
-                self.emit("extension_applied", step=step, point="before_model", name=extension.name)
-        context = replace(context, tools=harness.access.visible(context.tools) if include_tools else ())
-        if self._selected_tools is not None:
-            context = replace(context, tools=tuple(s for s in context.tools if s.name in self._selected_tools))
-        context_info = {}
+        try:
+            plan = _adapters.prepare_context(
+                harness.context_builder, harness.context_policy, self.state, specs,
+                feedback=feedback, extensions=self._components.extensions, model=model,
+                run_id=self.run_id, step=step, emit=self.emit,
+            )
+        except ContextOverflow as error:
+            self.emit("context_rejected", step=step, budget=dict(error.report))
+            raise RunStopped("context_limit") from error
+        context, context_info = plan.context, {}
         if harness.context_policy is not None:
-            try:
-                plan = harness.context_policy.prepare(context, model=model, run_id=self.run_id)
-            except ContextOverflow as error:
-                self.emit("context_rejected", step=step, budget=dict(error.report))
-                raise RunStopped("context_limit") from error
-            context = plan.context
-            visible = harness.access.visible(context.tools) if include_tools else ()
-            if self._selected_tools is not None:
-                visible = tuple(s for s in visible if s.name in self._selected_tools)
-            if visible != context.tools:
-                context = replace(context, tools=visible)
             context_info["budget"] = dict(plan.report)
             summary = plan.report.get("summary_model")
             if summary:
@@ -529,12 +505,10 @@ class Run:
         self.emit("context_built", model=model.name, step=step, entries=len(context.history), **context_info)
         started = perf_counter()
         self.control.check()
-        if harness.context_policy is not None:
-            revalidate = getattr(plan, "revalidate", None)
-            if revalidate is not None and not revalidate():
-                self.emit("context_revoked", step=step)
-                raise RunStopped("context_revoked")
-        if self.control.authorize and not self.control.authorize("model", model.name):
+        if plan.revalidate is not None and not plan.revalidate():
+            self.emit("context_revoked", step=step)
+            raise RunStopped("context_revoked")
+        if self.control.authorize is not None and not self.control.authorize("model", model.name):
             raise RunStopped("model_forbidden")
         self.control.check()
         with reserve("model", model.name) as ticket, measure_attempt() as transport:
@@ -544,13 +518,10 @@ class Run:
                 self.emit("model_dispatched", model=model.name, step=step)
             try:
                 ticket.dispatch()
-                streaming = getattr(model, "decide_stream", None)
-                if streaming is not None and getattr(model, "stream", False) is True:
-                    def forward(text):
-                        self.control.delta(text, origin={"run_id":self.run_id,"step":step,"model":model.name})
-                    decision = streaming(context, forward)
-                else:
-                    decision = model.decide(context)
+                def forward(text):
+                    self.control.delta(text, origin={"run_id": self.run_id, "step": step, "model": model.name})
+
+                decision = _adapters.invoke_model(model, context, forward)
             except ModelFailure as error:
                 self._tree.settle(None, None)
                 self.emit("model_failed", model=model.name, step=step, code=str(error), elapsed_ms=elapsed_ms(started), **transport)
@@ -573,10 +544,7 @@ class Run:
             raise
         raw = decision
         try:
-            for extension in self._components.extensions:
-                if extension.after_model is not None:
-                    decision = extension.after_model(decision)
-                    self.emit("extension_applied", step=step, point="after_model", name=extension.name)
+            decision = _adapters.extend(self._components.extensions, "after_model", raw, step, self.emit)
             action = decision.action
         except Exception as error:
             self.emit("model_interrupted", model=model.name, step=step, **transport, code=type(error).__name__,
