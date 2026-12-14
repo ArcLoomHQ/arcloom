@@ -91,6 +91,11 @@ class Harness:
         self.profile = profile
         self.plugins = resolve_plugins(plugins)
 
+    @property
+    def fingerprint(self):
+        """Stable identity of the declared components, for reports and checkpoint checks."""
+        return self._identity()
+
     def _identity(self):
         def tag(value):
             if value is None:
@@ -230,6 +235,7 @@ class Run:
         self._on_checkpoint = on_checkpoint
         self._recover_tool = recover_tool
         self._waiting: Optional[Checkpoint] = None
+        self._selected_tools = None
         self._effects = list(deepcopy(resume.effects)) if resume else []
         self._parent = _parent
         self._root = _parent._root if _parent else self
@@ -426,6 +432,12 @@ class Run:
         specs = harness.access.visible(tool.spec for tool in self._components.tools.values()) if include_tools else ()
         if self.control.authorize is not None and not self.control.authorize("model", model.name):
             raise RunStopped("model_forbidden")
+        if self.control.select_tools is not None:
+            selected = tuple(self.control.select_tools(self.task, specs)) if include_tools else ()
+            if len(set(selected)) != len(selected) or not set(selected).issubset(s.name for s in specs):
+                raise ValueError("Tool selection must be a subset of visible tools")
+            self._selected_tools = frozenset(selected)
+            specs = tuple(spec for spec in specs if spec.name in self._selected_tools)
         context = harness.context_builder(self.state, specs)
         if feedback is not None:
             context = replace(context, history=context.history + (feedback,))
@@ -434,6 +446,8 @@ class Run:
                 context = extension.before_model(context)
                 self.emit("extension_applied", step=step, point="before_model", name=extension.name)
         context = replace(context, tools=harness.access.visible(context.tools) if include_tools else ())
+        if self._selected_tools is not None:
+            context = replace(context, tools=tuple(s for s in context.tools if s.name in self._selected_tools))
         context_info = {}
         if harness.context_policy is not None:
             try:
@@ -443,6 +457,8 @@ class Run:
                 raise RunStopped("context_limit") from error
             context = plan.context
             visible = harness.access.visible(context.tools) if include_tools else ()
+            if self._selected_tools is not None:
+                visible = tuple(s for s in visible if s.name in self._selected_tools)
             if visible != context.tools:
                 context = replace(context, tools=visible)
             context_info["budget"] = dict(plan.report)
@@ -459,6 +475,8 @@ class Run:
         self.control.check()
         self._tree.charge_model()
         self._steps = step
+        if self._root._on_checkpoint is not None:
+            self.emit("model_dispatched", model=model.name, step=step)
         try:
             streaming = getattr(model, "decide_stream", None)
             if streaming is not None and getattr(model, "stream", False) is True:
@@ -481,17 +499,26 @@ class Run:
         except RunStopped as stopped:
             self.emit("model_interrupted", model=model.name, step=step, code=str(stopped),
                       input_tokens=decision.input_tokens, output_tokens=decision.output_tokens,
+                      cached_input_tokens=decision.cached_input_tokens,
                       elapsed_ms=elapsed_ms(started))
             raise
-        for extension in self._components.extensions:
-            if extension.after_model is not None:
-                decision = extension.after_model(decision)
-                self.emit("extension_applied", step=step, point="after_model", name=extension.name)
-        action = decision.action
+        raw = decision
+        try:
+            for extension in self._components.extensions:
+                if extension.after_model is not None:
+                    decision = extension.after_model(decision)
+                    self.emit("extension_applied", step=step, point="after_model", name=extension.name)
+            action = decision.action
+        except Exception as error:
+            self.emit("model_interrupted", model=model.name, step=step, code=type(error).__name__,
+                      input_tokens=raw.input_tokens, output_tokens=raw.output_tokens,
+                      cached_input_tokens=raw.cached_input_tokens, elapsed_ms=elapsed_ms(started))
+            raise
         self.emit(
             "model_decided", model=model.name, step=step, action=type(action).__name__,
             tool=action.name if isinstance(action, ToolCall) else None,
-            input_tokens=decision.input_tokens, output_tokens=decision.output_tokens,
+            input_tokens=raw.input_tokens, output_tokens=raw.output_tokens,
+            cached_input_tokens=raw.cached_input_tokens,
             elapsed_ms=elapsed_ms(started),
         )
         if not isinstance(action, (ToolCall, Reply)):
@@ -568,7 +595,7 @@ class Run:
             return self._reject(call, Failure("unknown_tool"))
         if self._parallel and (tool.effect != "read" or not tool.parallel_safe):
             return self._reject(call, Failure("parallel_tool_forbidden"))
-        if not harness.access.permits(call.name):
+        if not harness.access.permits(call.name) or (self._selected_tools is not None and call.name not in self._selected_tools):
             return self._reject(call, Failure("tool_forbidden"))
         call = deepcopy(call)
         if not valid_arguments(tool, call) or (tool.validate_input is not None
@@ -607,6 +634,8 @@ class Run:
                 self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False, code=str(error))
                 raise
             self._tool_calls += 1
+            if self._root._on_checkpoint is not None:
+                self.emit("tool_dispatched", tool=call.name, step=step, attempt=attempt)
             receipt = None
             if operation:
                 receipt = {"tool": call.name, "operation": operation, "status": "unknown"}

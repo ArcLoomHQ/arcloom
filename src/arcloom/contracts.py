@@ -36,6 +36,7 @@ class Decision:
     action: Action
     input_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
+    cached_input_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)

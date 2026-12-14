@@ -45,8 +45,8 @@ hello 0 0
 
 - 每个根任务使用新的 `RunControl`。`cancel("requested", source="ui")` 是请求，`stopped.wait(timeout)` 等待根任务清理完成，`outcome` 读取最终状态。`pause()` 在下一处可保存的策略边界或默认工具循环边界交出 `paused` 与 checkpoint。恢复用新控制对象。运行结束无法再撤回业务操作。
 - `ToolInvocation.check()` 可用于分段处理。`current_control()` 在本次执行的上下文中可读剩余秒数。自定义阻塞组件必须自行选择可中断的 I/O，不能从另一个线程安全地强停任意 Python 函数。
-- `RunControl(authorize=callback)` 接受操作类型和实际对象，授权点为 model（模型名）、tool（最终 ToolCall）、delegate（子配置与任务）、resume（检查点）。授权由应用提供。工具新字段 effect 可为 read、write、idempotent，普通 write 不自动重试。validate_input 和 validate_output 返回布尔值。`RunResult.effects` 中 acknowledged 表示收到回执，unknown 要复查业务存储。操作编号在一次逻辑调用的重试间保持不变。
-- 新检查点包含格式号、组件指纹、累计树用量与写入回执。旧版缺少可核验身份的检查点请先在原环境完成或显式迁移。模型、工具、策略和钩子变更必须更新公开名称或版本。运行开始前完成的外部数据变更由应用版本控制。
+- `RunControl(authorize=callback)` 接受操作类型和实际对象，授权点为 model（模型名）、tool（最终 ToolCall）、delegate（子配置与任务）、resume（检查点）。授权由应用提供。可传入 select_tools(task, specs) 选择工具名子集，调用阶段仍会核实选择范围和最终参数。工具新字段 effect 可为 read、write、idempotent，普通 write 不自动重试。validate_input 和 validate_output 返回布尔值。`RunResult.effects` 中 acknowledged 表示收到回执，unknown 要复查业务存储。操作编号在一次逻辑调用的重试间保持不变。
+- 新检查点包含格式号、组件指纹（可从 `host.fingerprint` 读取）、累计树用量与写入回执。旧版缺少可核验身份的检查点请先在原环境完成或显式迁移。模型、工具、策略和钩子变更必须更新公开名称或版本。运行开始前完成的外部数据变更由应用版本控制。
 - `context_built` 和 `tool_started` 标记调度意图，观察者可在这时取消。执行前终止会留下 `tool_aborted(invoked=False)`。模型调用后的取消记录 `model_interrupted` 及已知用量。TreeLimits.tokens 在下一次请求前阻止继续花费，单次费用仍可能越过阈值，不能代替外部计费硬上限。
 
 ### 最小运行
