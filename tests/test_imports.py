@@ -49,6 +49,24 @@ assert not hasattr(arcloom, 'not_an_export')
 assert arcloom.runtime.Run is arcloom.Run
 """)
 
+    def test_offline_task_does_not_load_pool_catalog_ledger_or_model_packages(self):
+        self.check_fresh("""
+import sys
+from arcloom.host import Defaults
+assert "arcloom.runtime" not in sys.modules
+from arcloom import Profile
+from arcloom.contracts import Task, Reply
+class Direct:
+    name = "echo"
+    def step(self, run, stage):
+        return Reply(run.task.request)
+bound = Defaults().bind(Profile("demo", strategy=Direct()))
+assert bound.build().run(Task("test", "ok")).answer == "ok"
+unused = {"concurrent.futures.thread", "arcloom.catalog", "arcloom.quota",
+          "arcloom_router", "arcloom_chat_completions", "arcloom_context"}
+assert not unused.intersection(sys.modules), unused.intersection(sys.modules)
+""")
+
     def test_public_imports_are_still_the_original_objects(self):
         self.check_fresh("""
 import arcloom

@@ -20,7 +20,7 @@ from .contracts import (
     ToolInvocation, ToolBatch, LinkedObservation,
 )
 from .control import activate, measure_attempt, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
-from .quota import reserve
+from ._admission import reserve
 from .drivers import capabilities_of
 from .host import resolve_driver, resolve_services
 from .loops import AgentLoop, driver_stamp

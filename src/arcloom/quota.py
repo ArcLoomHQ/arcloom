@@ -7,11 +7,8 @@ from threading import RLock
 from time import monotonic
 from typing import Optional
 
-from .control import current_control, RunStopped
-
-
-def _amount(value):
-    return type(value) is int and value >= 0
+from ._admission import _amount, _Ticket, reserve as reserve
+from .control import RunStopped
 
 
 @dataclass(frozen=True)
@@ -82,18 +79,6 @@ class Ledger:
             return Account(self, path)
 
 
-class _Ticket:
-    sent = False
-    tokens = None
-
-    def dispatch(self):
-        self.sent = True
-
-    def usage(self, *counts):
-        if counts and all(map(_amount, counts)):
-            self.tokens = sum(counts)
-
-
 class Account:
     def __init__(self, ledger, path):
         self._ledger, self._path = ledger, path
@@ -153,15 +138,3 @@ class Account:
                         row["tokens"] += actual
                         row["cost"] += rate.cost(actual)
                         row["unknown"] += int(not known)
-
-
-@contextmanager
-def reserve(kind, name):
-    """Use in a connector around a separately billed operation inside an active run."""
-    signal = current_control()
-    if signal is None or signal.account is None:
-        yield _Ticket()
-    else:
-        signal.check()
-        with signal.account.reserve(kind, name) as ticket:
-            yield ticket
