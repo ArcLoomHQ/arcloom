@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import ExitStack
 from hashlib import sha256
 import json
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -20,7 +19,7 @@ from .contracts import (
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation, ToolBatch, LinkedObservation,
 )
-from .control import activate, measure_attempt, Delegation, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
+from .control import activate, measure_attempt, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
 from .quota import reserve
 from .drivers import capabilities_of
 from .host import resolve_driver, resolve_services
@@ -572,10 +571,11 @@ class Run:
         entries = tuple(branches)
         if len({task.task_id for _, task in entries}) != len(entries):
             raise ValueError("Child task IDs must be unique")
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            def run(item):
-                return self.delegate(*item, _parallel=True)
-            return tuple(pool.map(run, entries))
+
+        def run(item):
+            return self.delegate(*item, _parallel=True)
+
+        return _adapters.parallel(entries, run, workers)
 
     def delegate(self, profile, task: Task, *, resume=None, event=None, _parallel=False) -> RunResult:
         """Run one synchronous child with independent state and an explicit tool scope."""
@@ -609,10 +609,9 @@ class Run:
         if self._recover_tool is None:
             self._charge_action()
         observation = self._execute_tool(call)
-        for extension in self._components.extensions:
-            if extension.after_tool is not None:
-                observation = extension.after_tool(observation)
-                self.emit("extension_applied", step=self._steps, point="after_tool", name=extension.name)
+        observation = _adapters.extend(
+            self._components.extensions, "after_tool", observation, self._steps, self.emit,
+        )
         if call.call_id:
             observation = LinkedObservation(observation.tool, observation.result, observation.failure,
                                             call.call_id, call.name, deepcopy(call.arguments))
@@ -628,13 +627,9 @@ class Run:
     def _execute_tool(self, call: ToolCall) -> Observation:
         harness = self._harness
         step = self._steps
-        for extension in self._components.extensions:
-            if extension.before_tool is not None:
-                outcome = extension.before_tool(call)
-                self.emit("extension_applied", step=step, point="before_tool", name=extension.name)
-                if isinstance(outcome, Failure):
-                    return self._reject(call, outcome)
-                call = outcome
+        call, rejection = _adapters.prepare_tool(self._components.extensions, call, step, self.emit)
+        if rejection is not None:
+            return self._reject(call, rejection)
         tool = self._components.tools.get(call.name)
         if tool is None:
             return self._reject(call, Failure("unknown_tool"))
@@ -655,16 +650,7 @@ class Run:
                 return Observation(call.name, result=dict(result))
             self._charge_action()
 
-        if isinstance(tool.execute, Delegation):
-            delegate = tool.execute
-
-            def dispatch(arguments, invocation):
-                child = self.delegate(delegate.profile, delegate.task(arguments, invocation))
-                if child.status in ("cancelled", "timeout"):
-                    raise RunStopped(child.status)
-                return delegate.project(child)
-
-            tool = replace(tool, execute=dispatch)
+        tool = _adapters.bind_tool(tool, self.delegate)
         for attempt in range(1, harness.limits.tool_attempts + 1):
             self.control.check()
             started = perf_counter()
@@ -677,11 +663,11 @@ class Run:
                 # Admission precedes one-use approvals and side effects.
                 with reserve("tool", call.name) as ticket:
                     self.control.check()
-                    if self.control.authorize and not self.control.authorize("tool", deepcopy(call)):
+                    if self.control.authorize is not None and not self.control.authorize("tool", deepcopy(call)):
                         self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
                                   code="tool_forbidden")
                         return Observation(call.name, failure=Failure("tool_forbidden"))
-                    if attempt == 1 and self.control.admit and not self.control.admit(deepcopy(call)):
+                    if attempt == 1 and self.control.admit is not None and not self.control.admit(deepcopy(call)):
                         self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
                                   code="approval_required")
                         return Observation(call.name, failure=Failure("approval_required"))
@@ -696,9 +682,7 @@ class Run:
                         receipt = {"tool": call.name, "operation": operation, "status": "unknown"}
                         self._effects.append(receipt)
                     try:
-                        result = dict(harness.executor.invoke(tool, deepcopy(dict(call.arguments)), invocation))
-                        if tool.validate_output is not None and not tool.validate_output(deepcopy(result)):
-                            raise ToolFailure("invalid_tool_result")
+                        result = _adapters.invoke_tool(harness.executor, tool, call.arguments, invocation)
                     except ToolFailure as error:
                         failure = error.failure
                         self.emit(

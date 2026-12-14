@@ -1,9 +1,10 @@
 """Trusted adapters for existing provider contracts. No Run or harness imports."""
 
+from copy import deepcopy
 from dataclasses import replace
 
-from .contracts import ContextPlan, ModelFailure
-from .control import RunStopped
+from .contracts import ContextPlan, Failure, ModelFailure, ToolFailure
+from .control import Delegation, RunStopped
 
 
 def route(source, task, attempt, on_fallback):
@@ -69,3 +70,46 @@ def prepare_context(builder, policy, state, specs, *, feedback, extensions, mode
         return ContextPlan(context, {})
     plan = policy.prepare(context, model=model, run_id=run_id)
     return ContextPlan(_visible(plan.context, names), plan.report, getattr(plan, "revalidate", None))
+
+
+def prepare_tool(extensions, call, step, emit):
+    """Keep the last rewritten name if a subsequent extension refuses the call."""
+    for extension in extensions:
+        if extension.before_tool is not None:
+            outcome = extension.before_tool(call)
+            if isinstance(outcome, Failure):
+                return call, outcome
+            call = outcome
+            emit("extension_applied", step=step, point="before_tool", name=extension.name)
+    return call, None
+
+
+def bind_tool(tool, delegate):
+    """Bind a child workflow without giving the executor a Run."""
+    target = tool.execute
+    if not isinstance(target, Delegation):
+        return tool
+
+    def dispatch(arguments, invocation):
+        child = delegate(target.profile, target.task(arguments, invocation))
+        if child.status in ("cancelled", "timeout"):
+            raise RunStopped(child.status)
+        return target.project(child)
+
+    return replace(tool, execute=dispatch)
+
+
+def invoke_tool(executor, tool, arguments, invocation):
+    """Pass one approved physical attempt to the selected executor."""
+    result = dict(executor.invoke(tool, deepcopy(dict(arguments)), invocation))
+    if tool.validate_output is not None and not tool.validate_output(deepcopy(result)):
+        raise ToolFailure("invalid_tool_result")
+    return result
+
+
+def parallel(entries, run, workers):
+    """Load the pool only when a workflow actually requests parallel reads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return tuple(pool.map(run, entries))

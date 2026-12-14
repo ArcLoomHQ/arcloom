@@ -3,8 +3,10 @@
 from dataclasses import replace
 import unittest
 
+from arcloom.catalog import Catalog, Entry
+
 from arcloom import Profile, RunControl, ToolAccess
-from arcloom.contracts import ContextPlan, Decision, ModelFailure, Reply, Task, Tool, ToolSpec
+from arcloom.contracts import ContextPlan, Decision, Failure, ModelFailure, Reply, Task, Tool, ToolCall, ToolSpec
 from arcloom.services import Extension
 
 
@@ -124,3 +126,87 @@ class AdapterTests(unittest.TestCase):
 
         result = Profile("demo", Route(log), context_policy=Revoked()).build().run(TASK)
         self.assertEqual((result.status, result.steps, log), ("context_revoked", 0, []))
+
+class ToolAdapterTests(unittest.TestCase):
+    def test_refusal_identifies_the_last_rewritten_call(self):
+        class Reader:
+            name = "reader"
+
+            def step(self, run, stage):
+                item = run.call_tool(ToolCall("alias", {}))
+                return Reply(item.tool)
+
+        extensions = (
+            Extension("rename", before_tool=lambda call: ToolCall("actual", {})),
+            Extension("reject", before_tool=lambda call: Failure("not_available")),
+        )
+        events = []
+        result = Profile("case", strategy=Reader(), extensions=extensions).build(events.append).run(TASK)
+        self.assertEqual((result.answer, result.tool_calls), ("actual", 0))
+        self.assertEqual([e.details["tool"] for e in events if e.kind == "tool_rejected"], ["actual"])
+
+    def test_live_grant_and_admission_are_checked_even_with_falsey_callbacks(self):
+        class Callback:
+            grant = True
+
+            def __call__(self, *args):
+                return self.grant
+
+            def __bool__(self):
+                return False
+
+        class Read:
+            name = "read"
+
+            def step(self, run, stage):
+                item = run.call_tool(ToolCall("read", {}))
+                return Reply(item.failure.code if item.failure else "unexpected")
+
+        for late, expected in ((True, "tool_forbidden"), (False, "approval_required")):
+            grant, admit = Callback(), Callback()
+            admit.grant = late
+            opened = []
+
+            def observe(event):
+                if event.kind == "tool_started" and late:
+                    grant.grant = False
+
+            def provider(stack):
+                opened.append(True)
+                return lambda args, inv: {}
+
+            catalog = Catalog(Entry(ToolSpec("read", "", ()), "1", provider, "read"))
+            host = Profile("test", strategy=Read(), plugins=(catalog.plugin(),)).build(observe)
+            result = host.run(TASK, control=RunControl(authorize=grant, admit=admit))
+            self.assertEqual((result.answer, result.tool_calls, opened), (expected, 0, []))
+
+    def test_failure_in_replacement_executor_releases_catalog_and_closes_trace(self):
+        log, events = [], []
+
+        def provider(stack):
+            stack.callback(log.append, "close")
+            return lambda args, inv: {"answer": "ok"}
+
+        class Alternative:
+            name = "alt@1"
+
+            def invoke(self, tool, arguments, invocation):
+                log.append(tool.execute(arguments, invocation)["answer"])
+                raise RuntimeError("connection closed")
+
+        class Reader:
+            name = "reader"
+
+            def step(self, run, stage):
+                run.call_tool(ToolCall("read", {}))
+                return Reply("unreachable")
+
+        catalog = Catalog(Entry(ToolSpec("read", "", ()), "1", provider, "read"))
+        profile = Profile("case", strategy=Reader(), executor=Alternative(), plugins=(catalog.plugin(),))
+        with self.assertRaisesRegex(RuntimeError, "connection closed"):
+            profile.build(events.append).run(TASK)
+        self.assertEqual(log, ["ok", "close"])
+        self.assertEqual(events[-1].details["status"], "component_error")
+        self.assertEqual(events[-1].details["tool_calls"], 1)
+        self.assertEqual([event.kind for event in events if event.kind.startswith("tool_")],
+                         ["tool_started", "tool_aborted"])
