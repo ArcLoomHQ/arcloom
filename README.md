@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.7](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.8](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -40,6 +40,10 @@ hello 0 0
 ```
 
 ## 使用说明
+
+### 授权与调度提交
+
+authorize 是可重复、无副作用的当前权限判断，模型和工具在调度前复查。`admit(call)` 单独负责在首次实际尝试前使用一次性批准，签名必须包含最终参数和资源版本。检查点恢复时应用应重新授权任务和历史数据。上下文策略可在 ContextPlan 返回 revalidate，宿主在 context_built 观察者执行完后调用它，撤权时结束为 context_revoked。
 
 ### 从 0.1.6 升级
 

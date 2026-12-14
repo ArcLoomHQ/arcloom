@@ -160,6 +160,7 @@ class ContextPlan:
 
     context: Context
     report: Mapping[str, object]
+    revalidate: Optional[Callable[[], bool]] = None
 
 
 class ContextOverflow(Exception):

@@ -77,7 +77,7 @@ def current_control():
 class RunControl:
     """One cancellation signal and deadline shared by a request and its children."""
 
-    def __init__(self, timeout=None, on_delta=None, *, poll=None, authorize=None, select_tools=None):
+    def __init__(self, timeout=None, on_delta=None, *, poll=None, authorize=None, select_tools=None, admit=None):
         if timeout is not None and (type(timeout) not in (int, float)
                                     or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("Timeout must be positive and finite")
@@ -87,6 +87,7 @@ class RunControl:
         self.poll = poll
         self.authorize = authorize
         self.select_tools = select_tools
+        self.admit = admit
         self._lock = RLock()
         self._pause = Event()
         self.stopped = Event()

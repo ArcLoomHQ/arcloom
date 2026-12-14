@@ -473,6 +473,14 @@ class Run:
         self.emit("context_built", model=model.name, step=step, entries=len(context.history), **context_info)
         started = perf_counter()
         self.control.check()
+        if harness.context_policy is not None:
+            revalidate = getattr(plan, "revalidate", None)
+            if revalidate is not None and not revalidate():
+                self.emit("context_revoked", step=step)
+                raise RunStopped("context_revoked")
+        if self.control.authorize and not self.control.authorize("model", model.name):
+            raise RunStopped("model_forbidden")
+        self.control.check()
         self._tree.charge_model()
         self._steps = step
         if self._root._on_checkpoint is not None:
@@ -629,6 +637,14 @@ class Run:
             self.emit("tool_started", step=step, tool=call.name, attempt=attempt, fields=sorted(call.arguments))
             try:
                 self.control.check()
+                if self.control.authorize and not self.control.authorize("tool", deepcopy(call)):
+                    self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
+                              code="tool_forbidden")
+                    return Observation(call.name, failure=Failure("tool_forbidden"))
+                if attempt == 1 and self.control.admit and not self.control.admit(deepcopy(call)):
+                    self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
+                              code="approval_required")
+                    return Observation(call.name, failure=Failure("approval_required"))
                 self._tree.charge_tool()
             except RunStopped as error:
                 self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False, code=str(error))
