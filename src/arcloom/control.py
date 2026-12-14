@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from threading import RLock
 from threading import Event
 from time import monotonic
 from typing import Callable, Optional
@@ -40,9 +43,13 @@ class TreeLimits:
 
     steps: int = 10
     tool_calls: int = 10
+    tokens: Optional[int] = None
+    max_depth: int = 1
 
     def __post_init__(self):
-        if any(type(n) is not int or n <= 0 for n in (self.steps, self.tool_calls)):
+        if any(type(n) is not int or n <= 0 for n in (self.steps, self.tool_calls, self.max_depth)):
+            raise ValueError("Expected positive integer tree limits")
+        if self.tokens is not None and (type(self.tokens) is not int or self.tokens < 1):
             raise ValueError("Expected positive integer tree limits")
 
 
@@ -50,25 +57,89 @@ class RunStopped(Exception):
     """Expected end condition at a runtime boundary."""
 
 
+_active_control = ContextVar("arcloom_control", default=None)
+
+
+@contextmanager
+def activate(signal):
+    token = _active_control.set(signal)
+    try:
+        yield
+    finally:
+        _active_control.reset(token)
+
+
+def current_control():
+    """Control for the active run. Outside a run return None."""
+    return _active_control.get()
+
+
 class RunControl:
     """One cancellation signal and deadline shared by a request and its children."""
 
-    def __init__(self, timeout=None, on_delta=None):
+    def __init__(self, timeout=None, on_delta=None, *, poll=None, authorize=None):
         if timeout is not None and (type(timeout) not in (int, float)
                                     or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("Timeout must be positive and finite")
         self._cancelled = Event()
         self.deadline = None if timeout is None else monotonic() + timeout
         self.on_delta = on_delta
+        self.poll = poll
+        self.authorize = authorize
+        self._lock = RLock()
+        self._pause = Event()
+        self.stopped = Event()
+        self.reason = self.source = self.requested_at = None
+        self.outcome = None
 
-    def cancel(self):
-        self._cancelled.set()
+    def cancel(self, reason="requested", *, source="user"):
+        """First request wins. Terminal acknowledgement follows cleanup."""
+        if not all(isinstance(s, str) and s.isascii() and s.replace("_", "").isalnum()
+                   and len(s) <= 48 for s in (reason, source)):
+            raise ValueError("Use short, non-sensitive reason codes")
+        with self._lock:
+            if self.stopped.is_set() or self._cancelled.is_set():
+                return False
+            self.reason, self.source = reason, source
+            self.requested_at = monotonic()
+            self._cancelled.set()
+            return True
+
+    def pause(self):
+        """Pause at the next resumable strategy boundary, not mid-write."""
+        self._pause.set()
+
+    @property
+    def pausing(self):
+        return self._pause.is_set()
+
+    def remaining(self, limit=None):
+        if self.deadline is None:
+            return limit
+        left = max(0.0, self.deadline - monotonic())
+        return left if limit is None else min(left, limit)
+
+    def wait(self, seconds):
+        self.check()
+        self._cancelled.wait(self.remaining(seconds))
+        self.check()
 
     def check(self):
+        if self.poll is not None and not self._cancelled.is_set():
+            command = self.poll()
+            if command == "cancel":
+                self.cancel(source="supervisor")
+            elif command == "pause":
+                self.pause()
         if self._cancelled.is_set():
             raise RunStopped("cancelled")
         if self.deadline is not None and monotonic() >= self.deadline:
             raise RunStopped("timeout")
+
+    def acknowledge(self, status):
+        with self._lock:
+            self.outcome = status
+            self.stopped.set()
 
     def delta(self, text):
         self.check()
@@ -93,17 +164,39 @@ class TreeBudget:
     """A synchronous run tree owns a single ledger, including retries and restored work."""
 
     def __init__(self, limits, resume):
+        self.lock = RLock()
         self.limits = limits
+        self.tokens = resume.tree_tokens if resume else 0
+        self.unknown = resume.missing_usage if resume else 0
         self.steps = max(resume.steps, resume.tree_steps) if resume else 0
         self.tool_calls = max(resume.tool_calls, resume.tree_tool_calls) if resume else 0
         if limits and (self.steps > limits.steps or self.tool_calls > limits.tool_calls):
             raise ValueError("Checkpoint exceeds tree budget")
 
     def check_model(self):
-        if self.limits and self.steps >= self.limits.steps:
-            raise RunStopped("tree_step_limit")
+        with self.lock:
+            if self.limits and self.limits.tokens and (self.tokens >= self.limits.tokens or self.unknown):
+                raise RunStopped("tree_token_limit")
+            if self.limits and self.steps >= self.limits.steps:
+                raise RunStopped("tree_step_limit")
+
+    def charge_model(self):
+        with self.lock:
+            self.check_model()
+            self.steps += 1
+
+    def settle(self, *usage):
+        with self.lock:
+            known = [n for n in usage if type(n) is int and n >= 0]
+            self.tokens += sum(known)
+            self.unknown += int(len(known) != len(usage))
+
+    def check_tool(self):
+        with self.lock:
+            if self.limits and self.tool_calls >= self.limits.tool_calls:
+                raise RunStopped("tree_tool_limit")
 
     def charge_tool(self):
-        if self.limits and self.tool_calls >= self.limits.tool_calls:
-            raise RunStopped("tree_tool_limit")
-        self.tool_calls += 1
+        with self.lock:
+            self.check_tool()
+            self.tool_calls += 1

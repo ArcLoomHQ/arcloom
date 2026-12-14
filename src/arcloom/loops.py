@@ -32,6 +32,12 @@ class ToolLoop:
     def run(self, session: Run) -> Reply:
         stage = Stage("start")
         while True:
+            session.control.check()
+            if session.control.pausing:
+                from .control import RunStopped
+                session._waiting = session._point(self.name, stage)
+                session.emit("run_paused", stage=stage.name)
+                raise RunStopped("paused")
             outcome = self.step(session, stage)
             if isinstance(outcome, Stage):
                 stage = outcome

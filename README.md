@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.6](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.7](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -40,6 +40,14 @@ hello 0 0
 ```
 
 ## 使用说明
+
+### 从 0.1.6 升级
+
+- 每个根任务使用新的 `RunControl`。`cancel("requested", source="ui")` 是请求，`stopped.wait(timeout)` 等待根任务清理完成，`outcome` 读取最终状态。`pause()` 在下一处可保存的策略边界或默认工具循环边界交出 `paused` 与 checkpoint。恢复用新控制对象。运行结束无法再撤回业务操作。
+- `ToolInvocation.check()` 可用于分段处理。`current_control()` 在本次执行的上下文中可读剩余秒数。自定义阻塞组件必须自行选择可中断的 I/O，不能从另一个线程安全地强停任意 Python 函数。
+- `RunControl(authorize=callback)` 接受操作类型和实际对象，授权点为 model（模型名）、tool（最终 ToolCall）、delegate（子配置与任务）、resume（检查点）。授权由应用提供。工具新字段 effect 可为 read、write、idempotent，普通 write 不自动重试。validate_input 和 validate_output 返回布尔值。`RunResult.effects` 中 acknowledged 表示收到回执，unknown 要复查业务存储。操作编号在一次逻辑调用的重试间保持不变。
+- 新检查点包含格式号、组件指纹、累计树用量与写入回执。旧版缺少可核验身份的检查点请先在原环境完成或显式迁移。模型、工具、策略和钩子变更必须更新公开名称或版本。运行开始前完成的外部数据变更由应用版本控制。
+- `context_built` 和 `tool_started` 标记调度意图，观察者可在这时取消。执行前终止会留下 `tool_aborted(invoked=False)`。模型调用后的取消记录 `model_interrupted` 及已知用量。TreeLimits.tokens 在下一次请求前阻止继续花费，单次费用仍可能越过阈值，不能代替外部计费硬上限。
 
 ### 最小运行
 
@@ -129,8 +137,8 @@ assert events[-1].run_id == result.run_id
 - `Profile(access=ToolAccess(allow=["lookup"], deny=[]), ...)` 只暴露允许的工具。省略 allow 表示继承，空列表全部拒绝，deny 优先。调用前最后一个钩子完成后再次核对实际工具名。禁止的工具返回 tool_forbidden，未注册的名称仍是 unknown_tool。可信插件仍在同一解释器中运行。
 - `host.run(task, control=RunControl(timeout=10, on_delta=callback))` 在边界检查取消和期限。可以从别的线程调用 control.cancel()。回调收到未经验证的原始模型内容，Trace 不写入片段。同步阻塞函数需要自行配置超时。异步入口见 [arcloom-async](https://github.com/ArcLoomHQ/arcloom-async)。
 - 模型可提供 candidates(task) 和 retryable(error)。每次切换都重新执行上下文准备，按实际选择的渲染器核算，分别消耗模型步数。见 [arcloom-router](https://github.com/ArcLoomHQ/arcloom-router)。
-- `Run.step_child` 推进一步策略，沿用本次运行。`Run.delegate(child_profile, task)` 创建独立运行。也可把 `Delegation(profile, make_task, project)` 用作工具处理器。make_task 接收参数和调用记录，project 将子结果裁成必要证据。只支持一层同步委派，父配置需显式 TreeLimits，子配置需显式 allow。由父调用方决定授权边界，新运行使用独立的状态和局部 Limits，整棵树共用控制信号和 TreeLimits。实际重试也扣工具总额。辅助摘要等域外调用另计。
-- Trace 通过 run_started.parent_run_id 和 child_finished.child_run_id 关联。步骤和调用次数仍按本次运行统计，根结果的 tree_steps 和 tree_tool_calls 记录任务树累计用量。检查点新增两个累计值和 scope_key，旧检查点使用缺省权限和原有计数。权限和树额度变化时拒绝恢复。完整示例见 [馆藏包](https://github.com/ArcLoomHQ/arcloom-library)。
+- `Run.step_child` 推进一步策略，沿用本次运行。`Run.delegate(child_profile, task)` 创建独立运行。也可把 `Delegation(profile, make_task, project)` 用作工具处理器。make_task 接收参数和调用记录，project 将子结果裁成必要证据。默认只开放一层同步委派，根配置需显式 TreeLimits，子配置需显式 allow。max_depth 可提高深度，同一父链拒绝重复 Profile 名称。Run.delegate_many 按输入顺序返回结果，并发分支只允许显式声明 read 且 parallel_safe 的工具。父策略需把等待中的子检查点保存在阶段数据里，再显式传给 delegate 的 resume 与 event。由父调用方决定授权边界，新运行使用独立的状态和局部 Limits，整棵树共用控制信号和 TreeLimits。实际重试也扣工具总额。辅助摘要等域外调用另计。
+- Trace 通过 run_started.parent_run_id 和 child_finished.child_run_id 关联。步骤和调用次数仍按本次运行统计，根结果的 tree_steps 和 tree_tool_calls 记录任务树累计用量。检查点新增两个累计值和 scope_key，不带组件身份的旧检查点需要先在原环境处理。权限和树额度变化时拒绝恢复。完整示例见 [馆藏包](https://github.com/ArcLoomHQ/arcloom-library)。
 
 ## 测试与验证
 

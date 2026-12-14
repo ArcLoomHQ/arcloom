@@ -60,12 +60,29 @@ class ToolInvocation:
     attempt: int
     operation_id: Optional[str] = None
 
+    def check(self):
+        """Long-running tools can check the active deadline between safe chunks."""
+        from .control import current_control
+        signal = current_control()
+        if signal is not None:
+            signal.check()
+
 
 @dataclass(frozen=True)
 class Tool:
     spec: ToolSpec
     version: str
     execute: Callable[[Mapping[str, object], ToolInvocation], Mapping[str, object]]
+    effect: Literal["unspecified", "read", "write", "idempotent"] = "unspecified"
+    validate_input: Optional[Callable] = None
+    validate_output: Optional[Callable] = None
+    parallel_safe: bool = False
+
+    def __post_init__(self):
+        if self.effect not in ("unspecified", "read", "write", "idempotent"):
+            raise ValueError("Unknown tool effect")
+        if self.parallel_safe and self.effect != "read":
+            raise ValueError("Only explicit reads can opt into parallel execution")
 
 
 @dataclass(frozen=True)
@@ -216,9 +233,16 @@ class Checkpoint:
     scope_key: str = ""
     tree_steps: int = 0
     tree_tool_calls: int = 0
+    tree_tokens: int = 0
+    missing_usage: int = 0
+
+    format_version: int = 2
+    identity: str = ""
+    effects: tuple[Mapping[str, object], ...] = ()
 
     def __post_init__(self) -> None:
-        counts = (self.steps, self.tool_calls, self.tool_actions, self.strategy_steps, self.tree_steps, self.tree_tool_calls)
+        counts = (self.steps, self.tool_calls, self.tool_actions, self.strategy_steps, self.tree_steps, self.tree_tool_calls,
+                  self.tree_tokens, self.missing_usage)
         if any(type(value) is not int or value < 0 for value in counts):
             raise ValueError("Invalid checkpoint counters")
         if (self.steps > self.limits.steps or self.tool_actions > self.limits.tool_actions
@@ -239,3 +263,7 @@ class RunResult:
     checkpoint: Optional[Checkpoint] = None
     tree_steps: int = 0
     tree_tool_calls: int = 0
+    tree_tokens: int = 0
+    missing_usage: int = 0
+    effects: tuple[Mapping[str, object], ...] = ()
+    stop_reason: Optional[str] = None
