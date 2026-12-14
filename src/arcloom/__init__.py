@@ -37,7 +37,7 @@ _EXPORTS = {
     "Stage": "strategies",
 }
 # Earlier eager imports also exposed module attributes such as arcloom.loops.
-_MODULES = frozenset(_EXPORTS.values()) | {"catalog", "discovery", "ports", "loops", "quota", "services", "trace"}
+_MODULES = frozenset(_EXPORTS.values()) | {"catalog", "discovery", "host", "ports", "loops", "quota", "services", "trace"}
 
 
 def __getattr__(name):

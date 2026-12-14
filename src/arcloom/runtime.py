@@ -15,17 +15,18 @@ from uuid import uuid4
 
 from .contracts import (
     Action, Checkpoint, ContextBuilder, ContextOverflow, ContextPolicy, Failure, Feedback, FinishCheck,
-    FullContext, HistoryEntry, Limits, Model, ModelFailure,
+    HistoryEntry, Limits, Model, ModelFailure,
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation, ToolBatch, LinkedObservation,
 )
 from .control import activate, measure_attempt, Delegation, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
 from .quota import reserve
 from .drivers import capabilities_of
-from .loops import AgentLoop, default_loop, driver_stamp
+from .host import resolve_driver, resolve_services
+from .loops import AgentLoop, driver_stamp
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
-from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
-from .strategies import ExecutionStrategy, Stage, StrategySelection, resolve_strategy
+from .services import Extension, StateStoreFactory, ToolExecutor
+from .strategies import ExecutionStrategy, Stage, StrategySelection
 from .trace import TraceEvent
 
 HARNESS_VERSION = "arcloom@10"
@@ -74,10 +75,7 @@ class Harness:
         access: ToolAccess = ToolAccess(),
         tree_limits: Optional[TreeLimits] = None,
     ) -> None:
-        if loop is not None and strategy is not None:
-            raise ValueError("Choose either loop or strategy for this run.")
-        if loop is None and strategy is None:
-            loop = default_loop(model)
+        self.loop, self.strategy = resolve_driver(model, loop, strategy)
         if not isinstance(access, ToolAccess):
             raise TypeError("Expected ToolAccess")
         if tree_limits is not None and not isinstance(tree_limits, TreeLimits):
@@ -85,8 +83,6 @@ class Harness:
         self.access = access
         self.tree_limits = tree_limits
         self.scope_key = "" if tree_limits is None and access == ToolAccess() else repr((access, tree_limits))
-        self.loop = loop
-        self.strategy = resolve_strategy(strategy) if strategy is not None else None
         driver = self.strategy if self.strategy is not None else self.loop
         self.driver_capabilities = capabilities_of(driver)
         self.model = model
@@ -94,14 +90,14 @@ class Harness:
         if len(self.tools) != len(tools):
             raise ValueError("Tool names must be unique within a harness.")
         self.specs = tuple(tool.spec for tool in tools)
-        self.context_builder = context_builder if context_builder is not None else FullContext()
+        self.context_builder, self.executor, self.state_store = resolve_services(
+            context_builder, executor, state_store,
+        )
         self.context_policy = context_policy
         self.retry_policy = retry_policy
         self.finish_checks = finish_checks
         self.limits = limits
         self.trace = trace
-        self.state_store = state_store if state_store is not None else MemoryStore()
-        self.executor = executor if executor is not None else LocalExecutor()
         self.extensions = extensions
         self.profile = profile
         self.plugins = resolve_plugins(plugins)
