@@ -28,7 +28,7 @@ from .services import Extension, LocalExecutor, MemoryStore, StateStoreFactory, 
 from .strategies import ExecutionStrategy, Stage, StrategySelection, resolve_strategy
 from .trace import TraceEvent
 
-HARNESS_VERSION = "arcloom@9"
+HARNESS_VERSION = "arcloom@10"
 ToolRecovery = Callable[[Tool, Mapping[str, object]], Optional[Mapping[str, object]]]
 
 

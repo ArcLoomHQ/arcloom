@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.12](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.13](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -41,7 +41,7 @@ hello 0 0
 
 ## 使用说明
 
-默认工具循环支持 `ToolBatch`，每批最多 64 个带独立编号的调用。按返回次序逐个校验、扣费和执行，不能将多个写操作视为原子提交。自定义策略和单工具循环收到批次时拒绝。具名工具结果使用 LinkedObservation，其中的原始参数属于私有运行状态。run_finished 的 stop_source 和 boundary 可定位停止来源和执行边界。
+默认工具循环和明确声明批量能力的驱动支持 `ToolBatch`，每批最多 64 个带独立编号的调用。按返回次序逐个校验、扣费和执行，不能将多个写操作视为原子提交。没有声明批量能力的驱动在第一项执行前拒绝整批，保留错误码 `batch_requires_tool_loop`。具名工具结果使用 LinkedObservation，其中的原始参数属于私有运行状态。run_finished 的 stop_source 和 boundary 可定位停止来源和执行边界。
 
 ### 授权与调度提交
 
@@ -99,13 +99,13 @@ assert (result.strategy_steps, result.steps, result.tool_calls) == (2, 0, 0)
 
 `host.run(task, on_checkpoint=save)` 在初次调度、每个顶层阶段边界和结束检查拒绝后，把 `Checkpoint` 交给同步保存函数。保存失败时异常向调用方传播。检查点包含原始任务、历史、下一阶段和已消费的额度。恢复时校验任务、配置名、策略名、预算上限与等待种类。应用负责来源校验、业务版本、存储、去重和副作用幂等。`ToolInvocation.operation_id` 可由外部执行器填入稳定的业务操作键。
 
-`strategy=` 和内置 `ToolLoop` 按完整步骤保存检查点。自定义 `loop=` 只在进入循环前保存一次，恢复时从该入口重跑。提供检查点回调后，Trace 事件的 `details.usage` 带累计用量，便于宿主在调用前持久化预算。普通调用沿用原有的执行路径，步骤内部的 Python 调用栈和连接由应用重建。
+`strategy=` 和声明 `step_checkpoints=True` 的循环（含内置 `ToolLoop`）按完整步骤保存检查点。其余 `loop=` 只在进入循环前保存一次，恢复时从该入口重跑。提供检查点回调后，Trace 事件的 `details.usage` 带累计用量，便于宿主在调用前持久化预算。普通调用沿用原有的执行路径，步骤内部的 Python 调用栈和连接由应用重建。
 
 恢复时可以提供 `recover_tool(tool, arguments)`。该回调在工具钩子和参数检查通过后查询已确认的操作结果。返回历史结果会记录 `tool_recovered`，保留已扣额度并继续写入观察。返回 `None` 才按新动作扣费。应用应同时校验操作标识、工具版本和参数。
 
 ### 默认工具循环
 
-只配置模型和工具时采用 `ToolLoop`。已有 `loop=` 继续使用 `run(session)` 协议，由循环自行组织结束检查，`strategy_steps` 为 0。`loop` 和 `strategy` 同时配置时将报错。也可从 `arcloom.loops` 导入 `ToolLoop`，将 `ToolLoop()` 作为普通的分步策略参与组合。
+只配置模型和工具时采用 `ToolLoop`。普通 `loop=` 继续使用 `run(session)` 协议，直接执行时 `strategy_steps` 为 0。宿主在交付前核对已装配的结束检查。`loop` 和 `strategy` 同时配置时将报错。也可从 `arcloom.loops` 导入 `ToolLoop`，将 `ToolLoop()` 作为普通的分步策略参与组合。
 
 ```python
 from arcloom import Profile
@@ -159,6 +159,39 @@ assert events[-1].run_id == result.run_id
 ### 请求分段计时
 
 `RunControl(queue_ms=...)` 接收宿主实际测得的排队毫秒数，未提供时留空。根运行开始事件保留该字段。结束事件的 `cleanup_ms` 记录本次退出资源栈所用时间。模型适配器可在每次决策中调用 `arcloom.control.record_transport`，将随机请求号、建连、首字节等待和读取时长写入当前模型事件。请求编号不包含任务与用户标识。各阶段与总时长存在包含关系，不要重复相加。
+
+### 从 0.1.12 升级 · 执行驱动
+
+保留 `Profile.build().run(Task)`、`loop=`、`strategy=` 和原导入路径。包根按需解析公开对象。仅导入 `arcloom.contracts` 不会加载执行器。发行包版本为 0.1.13，运行事件的宿主标记为 `arcloom@10`，插件 API 仍为 1。
+
+在驱动类或实例上放置可选的 `driver_capabilities`。旧实现默认仅接收单个动作。下面是一个处理批次的策略。每个请求都经过 `session.call_tool`，按实际权限与剩余额度单独检查。
+
+```python
+from arcloom import DriverCapabilities, Stage
+from arcloom.contracts import ToolBatch, ToolCall
+
+class Ordered:
+    name = "ordered@1"
+    driver_capabilities = DriverCapabilities(tool_batches=True)
+
+    def step(self, session, stage):
+        action = session.decide()
+        if isinstance(action, ToolBatch):
+            for call in action.calls:
+                session.call_tool(call)
+            return Stage("observe")
+        if isinstance(action, ToolCall):
+            session.call_tool(action)
+            return Stage("observe")
+        return action
+```
+
+- `tool_batches=True` 表示驱动能处理有序批次，不授予额外工具权限。`step_child` 只在子步骤内切换能力，退出时恢复。模型动作被拒时，仅一条 `model_failed` 记录该次请求的用量。
+- 受管 `strategy=` 始终分步执行。希望按阶段保存的自定义 `loop=` 需要同时实现 `run`、`step` 并声明 `step_checkpoints=True`。无检查点时执行 `run`，在每个可恢复阶段前调用 `session.loop_boundary(stage)` 协作暂停。传入 `on_checkpoint` 或 `resume` 时宿主改调 `step`。只有一个同名方法不会自动开启这项能力。
+- `run_started` 新增 `tool_batches` 和 `checkpoint_mode`（`step` 或 `entry`）。`strategy_step.tool_batches` 显示当前步骤的能力。变更自定义驱动的能力会影响顶层检查点身份。子组件变更还需更新父组合版本。保留原环境和配方，核对依赖后重建装配锁。
+- 已配置的结束检查对直接循环的返回值也生效。与受管策略不同，直接循环拒绝后返回 `failed` 和空答复，避免重跑副作用。循环可继续主动调用 `check_finish`。相同调度中未改变的答复及证据复用一次检查结论。再次调用模型、工具或子步骤，或更换答复后会重新检查。证据无法复制时保守复查。检查器应当无副作用。
+
+参阅[第三方与嵌套驱动测试](tests/test_drivers.py)、[交付检查](tests/test_delivery.py)及[导入兼容性](tests/test_imports.py)。
 
 ## 测试与验证
 
