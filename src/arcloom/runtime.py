@@ -19,7 +19,7 @@ from .contracts import (
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
     ToolInvocation, ToolBatch, LinkedObservation,
 )
-from .control import activate, Delegation, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
+from .control import activate, measure_attempt, Delegation, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
 from .quota import reserve
 from .loops import AgentLoop, ToolLoop
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
@@ -36,6 +36,19 @@ def no_retry(failure: Failure, attempt: int) -> bool:
 
 
 NO_RETRY = RetryPolicy("no-retry@1", no_retry)
+
+
+class _Lifetime(ExitStack):
+    def __init__(self, run):
+        super().__init__()
+        self.run = run
+
+    def __exit__(self, *exc):
+        start = perf_counter()
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.run._cleanup_ms = elapsed_ms(start)
 
 
 class Harness:
@@ -169,7 +182,7 @@ class Harness:
             recover_tool=recover_tool, control=control, _parent=_parent, _parallel=_parallel,
         )
         session.emit(
-            "run_started", harness=HARNESS_VERSION, profile=self.profile,
+            "run_started", queue_ms=control.queue_ms if _parent is None else None, harness=HARNESS_VERSION, profile=self.profile,
             model=self.model.name if self.model is not None else None,
             context=self.context_builder.name, retry_policy=self.retry_policy.name,
             context_policy=self.context_policy.name if self.context_policy is not None else None,
@@ -195,7 +208,7 @@ class Harness:
             session.control.check()
             if resume is not None:
                 session.emit("run_resumed", previous_run_id=resume.run_id, stage=resume.stage.name)
-            with ExitStack() as lifetime:
+            with _Lifetime(session) as lifetime:
                 if self.plugins:
                     session._mount_plugins(lifetime)
                 if driver is None and session.control.pausing and not isinstance(self.loop, ToolLoop):
@@ -378,7 +391,7 @@ class Run:
         elif status.endswith("_limit"):
             source = "budget"
         self.emit(
-            "run_finished", status=status, stop_reason=self.control.reason or (status if source else None),
+            "run_finished", cleanup_ms=getattr(self, "_cleanup_ms", None), status=status, stop_reason=self.control.reason or (status if source else None),
             stop_source=source,
             stop_requested_at=self.control.requested_at, boundary=self._boundary,
             tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown, effects=list(self._effects),
@@ -493,7 +506,7 @@ class Run:
         if self.control.authorize and not self.control.authorize("model", model.name):
             raise RunStopped("model_forbidden")
         self.control.check()
-        with reserve("model", model.name) as ticket:
+        with reserve("model", model.name) as ticket, measure_attempt() as transport:
             self._tree.charge_model()
             self._steps = step
             if self._root._on_checkpoint is not None:
@@ -509,12 +522,12 @@ class Run:
                     decision = model.decide(context)
             except ModelFailure as error:
                 self._tree.settle(None, None)
-                self.emit("model_failed", model=model.name, step=step, code=str(error), elapsed_ms=elapsed_ms(started))
+                self.emit("model_failed", model=model.name, step=step, code=str(error), elapsed_ms=elapsed_ms(started), **transport)
                 self.control.check()
                 raise RunStopped("model_error") from error
             except BaseException as error:
                 self._tree.settle(None, None)
-                self.emit("model_interrupted", model=model.name, step=step, code=type(error).__name__,
+                self.emit("model_interrupted", model=model.name, step=step, **transport, code=type(error).__name__,
                           elapsed_ms=elapsed_ms(started))
                 raise
             ticket.usage(decision.input_tokens, decision.output_tokens)
@@ -522,7 +535,7 @@ class Run:
         try:
             self.control.check()
         except RunStopped as stopped:
-            self.emit("model_interrupted", model=model.name, step=step, code=str(stopped),
+            self.emit("model_interrupted", model=model.name, step=step, **transport, code=str(stopped),
                       input_tokens=decision.input_tokens, output_tokens=decision.output_tokens,
                       cached_input_tokens=decision.cached_input_tokens,
                       elapsed_ms=elapsed_ms(started))
@@ -535,12 +548,12 @@ class Run:
                     self.emit("extension_applied", step=step, point="after_model", name=extension.name)
             action = decision.action
         except Exception as error:
-            self.emit("model_interrupted", model=model.name, step=step, code=type(error).__name__,
+            self.emit("model_interrupted", model=model.name, step=step, **transport, code=type(error).__name__,
                       input_tokens=raw.input_tokens, output_tokens=raw.output_tokens,
                       cached_input_tokens=raw.cached_input_tokens, elapsed_ms=elapsed_ms(started))
             raise
         self.emit(
-            "model_decided", model=model.name, step=step, action=type(action).__name__,
+            "model_decided", model=model.name, step=step, **transport, action=type(action).__name__,
             tool=action.name if isinstance(action, ToolCall) else None,
             input_tokens=raw.input_tokens, output_tokens=raw.output_tokens,
             cached_input_tokens=raw.cached_input_tokens,

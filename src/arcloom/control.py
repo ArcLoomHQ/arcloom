@@ -74,15 +74,50 @@ def current_control():
     return _active_control.get()
 
 
+_transport = ContextVar("arcloom_transport", default=None)
+
+
+@contextmanager
+def measure_attempt():
+    """Collect an adapter's numeric phases for this model attempt only."""
+    data = {}
+    token = _transport.set(data)
+    try:
+        yield data
+    finally:
+        _transport.reset(token)
+
+
+def record_transport(request_id, *, connect_ms=None, first_byte_ms=None, transfer_ms=None):
+    """Record an opaque outgoing request identifier and nonnegative client durations."""
+    data = _transport.get()
+    if data is None:
+        return
+    if not isinstance(request_id, str) or len(request_id) != 32 or any(
+            c not in "0123456789abcdef" for c in request_id):
+        raise ValueError("Expected a generated request identifier")
+    data["request_id"] = request_id
+    for key, value in (("connect_ms", connect_ms), ("first_byte_ms", first_byte_ms),
+                       ("transfer_ms", transfer_ms)):
+        if value is not None:
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError("Invalid phase duration")
+            data[key] = round(value, 3)
+
+
 class RunControl:
     """One cancellation signal and deadline shared by a request and its children."""
 
-    def __init__(self, timeout=None, on_delta=None, *, poll=None, authorize=None, select_tools=None, admit=None, on_frame=None, account=None):
+    def __init__(self, timeout=None, on_delta=None, *, poll=None, authorize=None, select_tools=None, admit=None, on_frame=None, account=None, queue_ms=None):
         if timeout is not None and (type(timeout) not in (int, float)
                                     or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("Timeout must be positive and finite")
         self._cancelled = Event()
         self.deadline = None if timeout is None else monotonic() + timeout
+        if queue_ms is not None and (type(queue_ms) not in (int, float) or not math.isfinite(queue_ms)
+                                     or queue_ms < 0):
+            raise ValueError("Expected nonnegative queue wait in milliseconds")
+        self.queue_ms = queue_ms
         self.account = account
         if account is not None and account.deadline is not None:
             self.deadline = min(self.deadline or account.deadline, account.deadline)

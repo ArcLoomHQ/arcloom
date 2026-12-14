@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.11](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.12](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -155,6 +155,10 @@ assert events[-1].run_id == result.run_id
 ### 工具目录与延迟加载
 
 `arcloom.catalog.Catalog` 接受一组 `Entry(spec, version, open, effect)`。`catalog.page(visible, query, offset=0, limit=20)` 只在已经可见的描述里检索，返回名称元组和下一页偏移量。可把 `lambda task, specs: catalog.page(specs, task.request)[0]` 传给 `RunControl(select_tools=...)`。通过 `catalog.plugin()` 安装。`open(stack)` 在一次运行首次真正执行时才构造处理函数，资源用 `stack.callback(close)` 登记。入口仍逐次检查授权，加载失败会清理半成品。目录元数据常驻内存。[可运行示例](tests/test_catalog.py)
+
+### 请求分段计时
+
+`RunControl(queue_ms=...)` 接收宿主实际测得的排队毫秒数，未提供时留空。根运行开始事件保留该字段。结束事件的 `cleanup_ms` 记录本次退出资源栈所用时间。模型适配器可在每次决策中调用 `arcloom.control.record_transport`，将随机请求号、建连、首字节等待和读取时长写入当前模型事件。请求编号不包含任务与用户标识。各阶段与总时长存在包含关系，不要重复相加。
 
 ## 测试与验证
 
