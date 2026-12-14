@@ -1,11 +1,53 @@
-"""Public API for the ArcLoom runtime."""
+"""Public imports. Resolve their original objects only when first requested."""
 
-from .control import current_control, Delegation, RunControl, ToolAccess, TreeLimits
-from .contracts import Checkpoint
-from .drivers import DriverCapabilities
-from .plugins import Plugin, PluginContext
-from .profiles import Profile
-from .runtime import Harness, Run
-from .strategies import ExecutionStrategy, Stage
+from importlib import import_module as _import_module
+from typing import TYPE_CHECKING
 
-__all__ = ["current_control", "Delegation", "RunControl", "ToolAccess", "TreeLimits", "Checkpoint", "DriverCapabilities", "ExecutionStrategy", "Harness", "Plugin", "PluginContext", "Profile", "Run", "Stage"]
+if TYPE_CHECKING:
+    from .contracts import Checkpoint
+    from .control import Delegation, RunControl, ToolAccess, TreeLimits, current_control
+    from .drivers import DriverCapabilities
+    from .plugins import Plugin, PluginContext
+    from .profiles import Profile
+    from .runtime import Harness, Run
+    from .strategies import ExecutionStrategy, Stage
+
+__all__ = [
+    "current_control", "Delegation", "RunControl", "ToolAccess", "TreeLimits", "Checkpoint",
+    "DriverCapabilities", "ExecutionStrategy", "Harness", "Plugin", "PluginContext",
+    "Profile", "Run", "Stage",
+]
+
+_EXPORTS = {
+    "current_control": "control",
+    "Delegation": "control",
+    "RunControl": "control",
+    "ToolAccess": "control",
+    "TreeLimits": "control",
+    "Checkpoint": "contracts",
+    "DriverCapabilities": "drivers",
+    "ExecutionStrategy": "strategies",
+    "Harness": "runtime",
+    "Plugin": "plugins",
+    "PluginContext": "plugins",
+    "Profile": "profiles",
+    "Run": "runtime",
+    "Stage": "strategies",
+}
+# Earlier eager imports also exposed module attributes such as arcloom.loops.
+_MODULES = frozenset(_EXPORTS.values()) | {"catalog", "discovery", "loops", "quota", "services", "trace"}
+
+
+def __getattr__(name):
+    if name in _EXPORTS:
+        value = getattr(_import_module("." + _EXPORTS[name], __name__), name)
+    elif name in _MODULES:
+        value = _import_module("." + name, __name__)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__) | _MODULES)

@@ -1,0 +1,54 @@
+"""Keep the package facade lazy while preserving the public type identities."""
+
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+import arcloom
+
+
+class ImportTests(unittest.TestCase):
+    def check_fresh(self, source):
+        # Match the exact source tree or installed wheel imported by the parent.
+        directory = str(Path(arcloom.__file__).resolve().parents[1])
+        script = f"import sys\nsys.path.insert(0, {directory!r})\n" + source
+        process = subprocess.run([sys.executable, "-I", "-B", "-c", script],
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(process.returncode, 0, process.stderr)
+
+    def test_contract_import_does_not_load_execution_modules(self):
+        self.check_fresh("""
+import sys
+import arcloom.contracts
+modules = sorted(n for n in sys.modules if n.startswith('arcloom.'))
+assert modules == ['arcloom.contracts'], modules
+""")
+
+    def test_symbol_lookup_and_introspection_are_lazy(self):
+        self.check_fresh("""
+import sys
+import arcloom
+assert set(arcloom.__all__) <= set(dir(arcloom))
+assert 'arcloom.runtime' not in sys.modules
+from arcloom import DriverCapabilities
+assert 'arcloom.runtime' not in sys.modules
+assert DriverCapabilities is arcloom.drivers.DriverCapabilities
+assert arcloom.contracts.Task.__module__ == 'arcloom.contracts'
+assert 'arcloom.runtime' not in sys.modules
+assert not hasattr(arcloom, 'not_an_export')
+assert arcloom.runtime.Run is arcloom.Run
+""")
+
+    def test_public_imports_are_still_the_original_objects(self):
+        self.check_fresh("""
+import arcloom
+from arcloom import *
+for name in arcloom.__all__:
+    obj = globals()[name]
+    assert obj is getattr(arcloom, name)
+    assert obj is getattr(getattr(arcloom, obj.__module__.split('.')[-1]), name)
+assert Stage.__module__ == 'arcloom.strategies'
+assert Checkpoint.__module__ == 'arcloom.contracts'
+assert type(Profile('p', object()).build().loop).__module__ == 'arcloom.loops'
+""")
