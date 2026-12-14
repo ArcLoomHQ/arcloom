@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.10](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.11](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -151,6 +151,10 @@ assert events[-1].run_id == result.run_id
 通过 `RunControl(account=ledger.account(tenant, user, run))` 绑定可信身份。同一计费窗口共享一个 `arcloom.quota.Ledger`，三个层级各用 `Limit(tokens, cost, parallel, seconds)`。`rates` 按 `("model", model.name)`、`("summary", name)`、`("embedding", name)` 和 `("tool", tool_name)` 注册 `Rate(tokens=上界, per_token=整数单价, fixed=固定费用)`。未登记则拒绝，包括免费工具。并发限制针对正在执行的请求，委派工具占一个名额。
 
 发送前同时预占三层余额，按回包归还差额，发送后用量不明保留整笔并累计 `unknown`。`account.report("tenant")`、`report("user")`、`report()` 分别核对三层，勿把父子报告重复相加。单价和上界由宿主根据服务契约明确给定。服务端超报时记录实际值并冻结后续请求。此实现只覆盖本进程的计费窗口，进程重启后需要外部账本。见[并发、结算和超报用例](tests/test_quota.py)。
+
+### 工具目录与延迟加载
+
+`arcloom.catalog.Catalog` 接受一组 `Entry(spec, version, open, effect)`。`catalog.page(visible, query, offset=0, limit=20)` 只在已经可见的描述里检索，返回名称元组和下一页偏移量。可把 `lambda task, specs: catalog.page(specs, task.request)[0]` 传给 `RunControl(select_tools=...)`。通过 `catalog.plugin()` 安装。`open(stack)` 在一次运行首次真正执行时才构造处理函数，资源用 `stack.callback(close)` 登记。入口仍逐次检查授权，加载失败会清理半成品。目录元数据常驻内存。[可运行示例](tests/test_catalog.py)
 
 ## 测试与验证
 
