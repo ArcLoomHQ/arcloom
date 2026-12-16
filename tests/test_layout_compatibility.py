@@ -1,0 +1,38 @@
+"""Freeze representative 0.1.18 wire identities before changing the source layout."""
+
+import pickle
+import unittest
+
+from arcloom import Managed, Profile, Stage, ToolAccess, TreeLimits
+from arcloom.loops import ToolLoop
+from arcloom.ports import Driver, Finish
+
+
+class LayoutCompatibilityTests(unittest.TestCase):
+    def test_legacy_checkpoint_tags_resolve_to_the_public_types(self):
+        self.assertEqual(Stage.__module__, "arcloom.strategies")
+        self.assertEqual(ToolLoop.__module__, "arcloom.loops")
+        self.assertEqual(Managed.__module__, "arcloom.managed")
+        stage = Stage("review", {"notes": ["ok"]})
+        self.assertEqual(pickle.loads(pickle.dumps(stage)), stage)
+
+    def test_default_and_explicit_loop_fingerprints(self):
+        self.assertEqual(
+            Profile("demo", object()).build().fingerprint,
+            "fb20521deb5410a0d6b39fe17a4c5e0d1071aa1b3c8afe8f273df9abaad214a8",
+        )
+        self.assertEqual(
+            Profile("demo", strategy=ToolLoop()).build().fingerprint,
+            "13c31aca0a23ec189a5927d043176d9f6e8645c51e30c804c3735ad69c55481f",
+        )
+        locked = Profile("demo", object(), tree_limits=TreeLimits(), access=ToolAccess(allow=()))
+        self.assertEqual(locked.build().fingerprint,
+                         "8332897cd3b050b23cb46ada3dea5811cd958eb0b7211ebd5f2fbdbb9d579bf5")
+
+    def test_managed_driver_fingerprint(self):
+        driver = Driver("driver", "1", (), (), lambda view: Finish("ok"))
+        strategy = Managed(driver, (), scope="demo", policy="1", deliver=lambda run, view, answer: True)
+        self.assertEqual(
+            Profile("managed", strategy=strategy).build().fingerprint,
+            "e73255e8e6bef50b276ff3d1a5fa86f1de699958a2b9434112ff2c2ff33ab345",
+        )
