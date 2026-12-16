@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.15](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.16](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -279,6 +279,40 @@ policies TR-01@3 0 1
 - 没有配置模型时仍可离线运行。选择路由时把已审核的路由器显式交给 `model=`。每次尝试独立构建上下文并计费。上下文钩子和策略提供的工具名称会与本次已注册且可见的集合取交集。需要新增工具时先用 `tools=` 或插件注册。
 - `run_started.harness` 现为 `arcloom@11`。原有策略、`arcloom.quota.reserve`、工具目录、旧组件类型路径和 `Profile.build().run(Task)` 保持可用。组件的实际实现及版本参与指纹，修改后需重建装配锁并复核兼容性。默认组件仍随一个标准库内核 wheel 分发。
 - 参阅[装配测试](tests/test_host.py)、[路由与执行回归](tests/test_adapters.py)和[外部计费测试](tests/test_external_account.py)。
+
+### 从 0.1.15 升级 · 运行时对象的生命周期
+
+`Profile.build().run(Task)` 和 `RunControl` 原有参数保持可用。宿主事件标记为 `arcloom@12`，插件 API 仍为 1。更新装配锁前先保存原环境和在途任务。
+
+**组件归属。** `Profile` 在创建时固定工具、扩展、结束检查与插件的集合。显式传入的组件实例仍由调用方管理，可复用对象需要支持并发。需要每次创建的顶层策略可用 [`StrategyFactory`](src/arcloom/host.py)。工厂返回的名称与驱动能力必须符合声明。把版本写进名称。恢复时会创建新实例，可恢复进度应放在 `Stage` 或 `State`。
+
+```python
+from arcloom import Profile
+from arcloom.contracts import Reply, Task
+from arcloom.host import StrategyFactory
+
+
+class Counter:
+    name = "count@1"
+
+    def __init__(self):
+        self.count = 0
+
+    def step(self, run, stage):
+        self.count += 1
+        return Reply(str(self.count))
+
+
+host = Profile("local", strategy=StrategyFactory(Counter.name, Counter)).build()
+print([host.run(Task(key, "count")).answer for key in ("a", "b")])
+```
+
+两次都从 1 开始，输出 `['1', '1']`。改成 `strategy=Counter()` 将共享同一个实例，输出 `['1', '2']`。
+
+- **执行与预算。** [`Run`](src/arcloom/runtime.py)协调策略与交付。每个根任务独占一个控制对象直到清理结束，重叠使用会在装配前抛出 `ValueError`。委派共享根信号和树预算。[局部计数](src/arcloom/budget.py)、[整树用量](src/arcloom/control.py)与计费窗口各自维护。[Trace 接收方](src/arcloom/trace.py)同步执行，使用独立于预算的锁。慢回调仍会延迟事件交付。
+- **工具选择。** [子策略按路径保存选择](src/arcloom/dispatch.py)，相同子步骤沿用相同 `slot`。模型请求后的工具选择与最终授权分别核对。无模型的直接调用仍须配置 `ToolAccess` 和适用的 `authorize`。实际模型请求与工具重试见 [model_calls.py](src/arcloom/model_calls.py) 和 [tool_calls.py](src/arcloom/tool_calls.py)。
+- **恢复。** 配套使用 `arcloom-durable 0.1.6`。未配置选择器的版本 2 检查点保留旧编码。带 `tool_selections` 的检查点要求新内核和当前选择器，空集合仍表示没有工具。已发生模型调用但缺少原选择记录的旧任务，若启用选择器会被拒绝。需在原环境收尾，或由宿主确认副作用后重新发起。不能删除限制字段降级。检查点中的自定义数据必须支持独立复制，持久化时还需支持相应编解码器。
+- **插件。** 在 `setup` 内取得已声明服务，登记清理。原先延迟调用 `require` 的插件仍可在本次运行和清理期间使用它。全部清理完成后，再查询会抛出 `RuntimeError`。已发放句柄的关闭由提供方负责。
 
 ## 测试与验证
 

@@ -33,7 +33,7 @@ from .strategies import ExecutionStrategy, Stage
 from .tool_calls import execute_tool
 from .trace import RunTrace, TraceEvent
 
-HARNESS_VERSION = "arcloom@11"
+HARNESS_VERSION = "arcloom@12"
 ToolRecovery = Callable[[Tool, Mapping[str, object]], Optional[Mapping[str, object]]]
 
 
