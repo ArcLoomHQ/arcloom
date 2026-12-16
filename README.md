@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.17](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.18](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -324,11 +324,24 @@ print([host.run(Task(key, "count")).answer for key in ("a", "b")])
 | 让一次执行调用模型或工具 | [execution.py](src/arcloom/execution.py) 中的 `Run`，再沿 [model_calls.py](src/arcloom/model_calls.py) 或 [tool_calls.py](src/arcloom/tool_calls.py) 查看调用顺序 |
 | 控制嵌套步骤、等待与暂停 | [dispatch.py](src/arcloom/dispatch.py) 中的 `Frame`、`ToolSelections` 和 `Scheduler` |
 | 复用一次交付检查结果 | [delivery.py](src/arcloom/delivery.py) 中的 `Delivery` |
-| 区分取消、计数和传输计时 | [control.py](src/arcloom/control.py)、[budget.py](src/arcloom/budget.py) 和 [shared/attempts.py](src/arcloom/shared/attempts.py) |
+| 区分取消、计数和传输计时 | [control.py](src/arcloom/control.py)、[budget.py](src/arcloom/budget.py) 和 [timing.py](src/arcloom/timing.py) |
 
 每个文件围绕一种需要一起修改的行为组织。新增供应商时，优先在适配器中实现。修改底层机制时，用[导入测试](tests/test_imports.py)确认单独导入它不会加载宿主。
 
 若扩展按 `__module__` 存储类型名称，`Run` 的定义位置已移至 `arcloom.execution`，`TreeLimits` 移至 `arcloom.budget`，`RunStopped` 移至 `arcloom.signals`。自定义类型标签要单独核对。内置 `Checkpoint` 与 `Stage` 的声明路径未变。原有私有文件 `_adapters.py` 已拆入表中的模块，第三方请使用公开入口。
+
+### 从 0.1.17 升级 · 按能力查找复用代码
+
+0.1.18 移除了内核的 `arcloom.shared` 内部路径。应用继续从 `arcloom.services` 导入 `Extension`，从 `arcloom.quota` 导入 `reserve`，从 `arcloom.control` 导入 `record_transport`。事件标记仍为 `arcloom@12`，插件 API 和内置检查点类型标签保持不变。若曾直接引用下列内部路径，更新导入并重建装配锁。
+
+| 旧内部路径 | 当前实现和依赖方向 |
+| --- | --- |
+| `shared.admission` | [admission.py](src/arcloom/admission.py) 从 [signals.py](src/arcloom/signals.py) 读取活动信号。预留协议可单独使用，内置账本 `quota` 依赖这份协议。 |
+| `shared.attempts.AttemptLog` | [trace.py](src/arcloom/trace.py) 维护单次尝试的事件信息。 |
+| `shared.attempts` 的 `elapsed_ms`、`measure_attempt`、`record_transport` | [timing.py](src/arcloom/timing.py) 管理耗时和传输阶段记录。旧的 `control.measure_attempt` 和 `control.record_transport` 继续可用。 |
+| `shared.extensions.extend` | [hooks.py](src/arcloom/hooks.py) 按登记顺序执行钩子。工具请求被拒绝时，`prepare_tool` 返回最后一次成功改写的调用和拒绝原因。 |
+
+新增能力时，先确认谁定义规则、谁持有状态、谁验证失败路径。两个调用方复用一条规则时，直接调用负责这条规则的模块。只有一组职责清楚、需要独立维护的模块才建立子包。用[独立导入测试](tests/test_imports.py)核对底层能力不会带入宿主和账本，用[钩子测试](tests/test_hooks.py)检查顺序与提前停止。
 
 ## 测试与验证
 
