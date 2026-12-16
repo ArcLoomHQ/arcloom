@@ -449,7 +449,7 @@ class Run:
         self._boundary = "model"
         self.control.check()
         step = self.budget.next_model_step()
-        if self.control.authorize is not None and not self.control.authorize("model", model.name):
+        if not self.control.policy.permits("model", model.name):
             raise RunStopped("model_forbidden")
         specs = harness.access.visible(tool.spec for tool in self._components.tools.values()) if include_tools else ()
         specs = self.selections.visible(self.frame, specs, include_tools)
@@ -477,7 +477,7 @@ class Run:
         if plan.revalidate is not None and not plan.revalidate():
             self.emit("context_revoked", step=step)
             raise RunStopped("context_revoked")
-        if self.control.authorize is not None and not self.control.authorize("model", model.name):
+        if not self.control.policy.permits("model", model.name):
             raise RunStopped("model_forbidden")
         self.control.check()
         with reserve("model", model.name) as ticket, measure_attempt() as transport:
@@ -554,7 +554,7 @@ class Run:
             raise ToolFailure("delegation_scope_required")
         if len(self._lineage) > self.budget.tree.limits.max_depth or profile.name in self._lineage:
             raise ToolFailure("delegation_depth")
-        if self.control.authorize is not None and not self.control.authorize("delegate", (profile, task)):
+        if not self.control.policy.permits("delegate", (profile, task)):
             raise ToolFailure("delegation_denied")
         self.emit("child_started", profile=profile.name)
         child = profile.build(self._harness.trace).run(
@@ -604,7 +604,7 @@ class Run:
         if not valid_arguments(tool, call) or (tool.validate_input is not None
                                                and not tool.validate_input(deepcopy(call.arguments))):
             return self._reject(call, Failure("invalid_arguments"))
-        if self.control.authorize is not None and not self.control.authorize("tool", deepcopy(call)):
+        if not self.control.policy.permits_tool(call):
             return self._reject(call, Failure("tool_forbidden"))
         if self._recover_tool is not None:
             result = self._recover_tool(tool, dict(call.arguments))
@@ -626,14 +626,11 @@ class Run:
                 # Admission precedes one-use approvals and side effects.
                 with reserve("tool", call.name) as ticket:
                     self.control.check()
-                    if self.control.authorize is not None and not self.control.authorize("tool", deepcopy(call)):
+                    rejection = self.control.policy.rejection(call, attempt)
+                    if rejection is not None:
                         self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
-                                  code="tool_forbidden")
-                        return Observation(call.name, failure=Failure("tool_forbidden"))
-                    if attempt == 1 and self.control.admit is not None and not self.control.admit(deepcopy(call)):
-                        self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
-                                  code="approval_required")
-                        return Observation(call.name, failure=Failure("approval_required"))
+                                  code=rejection)
+                        return Observation(call.name, failure=Failure(rejection))
                     self.budget.tree.charge_tool()
                     ticket.dispatch()
                     self.budget.record_tool()

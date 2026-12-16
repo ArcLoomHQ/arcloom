@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from threading import RLock
 from threading import Event
@@ -105,6 +106,40 @@ def record_transport(request_id, *, connect_ms=None, first_byte_ms=None, transfe
             data[key] = round(value, 3)
 
 
+@dataclass
+class CallPolicy:
+    """Live authorization and the separate, consumable first-attempt approval."""
+
+    authorize: Optional[Callable] = None
+    select_tools: Optional[Callable] = None
+    admit: Optional[Callable] = None
+
+    def permits(self, kind, value):
+        return self.authorize is None or self.authorize(kind, value)
+
+    def permits_tool(self, call):
+        return self.authorize is None or self.authorize("tool", deepcopy(call))
+
+    def rejection(self, call, attempt):
+        if not self.permits_tool(call):
+            return "tool_forbidden"
+        if attempt == 1 and self.admit is not None and not self.admit(deepcopy(call)):
+            return "approval_required"
+        return None
+
+
+@dataclass
+class StreamOutput:
+    on_delta: Optional[Callable] = None
+    on_frame: Optional[Callable] = None
+
+    def send(self, text, origin):
+        if self.on_frame is not None:
+            self.on_frame({**(origin or {}), "text": text})
+        if self.on_delta is not None:
+            self.on_delta(text)
+
+
 class RunControl:
     """One cancellation signal and deadline shared by a request and its children."""
 
@@ -121,18 +156,56 @@ class RunControl:
         self.account = account
         if account is not None and account.deadline is not None:
             self.deadline = min(self.deadline or account.deadline, account.deadline)
-        self.on_delta = on_delta
-        self.on_frame = on_frame
+        self.output = StreamOutput(on_delta, on_frame)
+        self.policy = CallPolicy(authorize, select_tools, admit)
         self.poll = poll
-        self.authorize = authorize
-        self.select_tools = select_tools
-        self.admit = admit
         self._lock = RLock()
         self._pause = Event()
         self.stopped = Event()
         self.reason = self.source = self.requested_at = None
         self.outcome = None
         self._owner = None
+
+    # Source-compatible access for existing connectors and live callback replacement.
+    @property
+    def authorize(self):
+        return self.policy.authorize
+
+    @authorize.setter
+    def authorize(self, value):
+        self.policy.authorize = value
+
+    @property
+    def admit(self):
+        return self.policy.admit
+
+    @admit.setter
+    def admit(self, value):
+        self.policy.admit = value
+
+    @property
+    def select_tools(self):
+        return self.policy.select_tools
+
+    @select_tools.setter
+    def select_tools(self, value):
+        self.policy.select_tools = value
+
+    @property
+    def on_delta(self):
+        return self.output.on_delta
+
+    @on_delta.setter
+    def on_delta(self, value):
+        self.output.on_delta = value
+
+    @property
+    def on_frame(self):
+        return self.output.on_frame
+
+    @on_frame.setter
+    def on_frame(self, value):
+        self.output.on_frame = value
 
     def claim_root(self):
         """Claim this signal before entering setup. A delegated child never claims it."""
@@ -197,10 +270,7 @@ class RunControl:
 
     def delta(self, text, *, origin=None):
         self.check()
-        if self.on_frame is not None:
-            self.on_frame({**(origin or {}), "text":text})
-        if self.on_delta is not None:
-            self.on_delta(text)
+        self.output.send(text, origin)
         self.check()
 
 
