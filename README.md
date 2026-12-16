@@ -334,6 +334,8 @@ print([host.run(Task(key, "count")).answer for key in ("a", "b")])
 
 0.1.18 移除了内核的 `arcloom.shared` 内部路径。应用继续从 `arcloom.services` 导入 `Extension`，从 `arcloom.quota` 导入 `reserve`，从 `arcloom.control` 导入 `record_transport`。事件标记仍为 `arcloom@12`，插件 API 和内置检查点类型标签保持不变。若曾直接引用下列内部路径，更新导入并重建装配锁。
 
+从旧工作区安装时，检查 `build/lib/arcloom` 是否还保留上版源码。旧构建目录中的文件可能被一并打进新版 wheel，即便安装目标是新虚拟环境。推荐用干净检出的源码构建。需要复用工作区时，先把原 `build/lib` 备份到构建目录之外，再重新构建安装。用 `python -m pip show -f arcloom` 核对清单，确认有 `admission.py`、`hooks.py`、`timing.py`，且没有旧的 `arcloom/shared/` 或 `arcloom/_adapters.py`。
+
 | 旧内部路径 | 当前实现和依赖方向 |
 | --- | --- |
 | `shared.admission` | [admission.py](src/arcloom/admission.py) 从 [signals.py](src/arcloom/signals.py) 读取活动信号。预留协议可单独使用，内置账本 `quota` 依赖这份协议。 |
