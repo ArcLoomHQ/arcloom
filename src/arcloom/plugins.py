@@ -37,6 +37,17 @@ class RunComponents:
     extensions: list[Extension]
     finish_checks: list[FinishCheck]
 
+    def mount(self, plugins, lifetime, emit):
+        if not plugins:
+            return
+        mount_plugins(plugins, self, lifetime)
+        emit(
+            "plugins_ready",
+            tools={name: tool.version for name, tool in self.tools.items()},
+            extensions=[extension.name for extension in self.extensions],
+            finish_checks=[check.name for check in self.finish_checks],
+        )
+
 
 class PluginContext:
     def __init__(

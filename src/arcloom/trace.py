@@ -37,3 +37,18 @@ class RunTrace:
             self.sequence += 1
             self.sink(TraceEvent(self.run_id, task_id, self.sequence,
                                  datetime.now(timezone.utc).isoformat(), kind, details))
+
+
+
+def stop_fields(control, status, root):
+    """Describe the cause separately from the stage at which control was returned."""
+    source = control.source
+    if status == "timeout":
+        source = "deadline"
+    elif status.endswith("_limit"):
+        source = "budget"
+    info = dict(stop_reason=control.reason or (status if source else None),
+                stop_source=source, stop_requested_at=control.requested_at)
+    if root and control.account:
+        info["quota"] = {key: value for key, value in control.account.report().items() if key != "services"}
+    return info

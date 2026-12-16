@@ -1,9 +1,11 @@
-"""Scope a decision to one synchronous strategy path, independent of tool grants."""
+"""Schedule strategy steps, preserving each path across child steps and waits."""
 
 from dataclasses import dataclass, replace
 
-from .contracts import State, Task
+from .contracts import Reply, State, Task
 from .drivers import DriverCapabilities, capabilities_of
+from .signals import RunStopped
+from .strategies import Stage
 
 
 @dataclass(frozen=True)
@@ -75,9 +77,87 @@ class ToolSelections:
         return tuple((path, tuple(sorted(names))) for path, names in sorted(self.choices.items()))
 
 
-def parallel(entries, run, workers):
+class Scheduler:
+    """Pause only at a completed boundary. A waiting stage takes precedence over a pause."""
+
+    def __init__(self, control, *, capture, save, charge, emit):
+        self.control = control
+        self.charge = charge
+        self.capture = capture
+        self.save = save
+        self.emit = emit
+        self.waiting = None
+
+    def pause(self, point):
+        self.waiting = point
+        self.emit("run_paused", stage=point.stage.name)
+        raise RunStopped("paused")
+
+    def loop_boundary(self, loop, frame, stage):
+        self.control.check()
+        if not self.control.pausing:
+            return
+        if loop is None or frame.path or not frame.capabilities.step_checkpoints:
+            raise ValueError("This loop does not provide a safe pause boundary")
+        self.pause(self.capture(loop.name, stage))
+
+    def run_loop(self, name, *, boundary, invoke, accept):
+        entry = Stage("start")
+        if self.save is not None:
+            self.save(self.capture(name, entry))
+        if self.control.pausing:
+            boundary(entry)
+        reply = invoke()
+        if not accept(reply):
+            # A direct loop may have written data. Never restart it on a rejected reply.
+            self.control.check()
+            raise RunStopped("failed")
+        return reply
+
+    def step(self, strategy, stage, *, batches, invoke):
+        self.control.check()
+        number = self.charge()
+        self.emit("strategy_step", strategy_step=number, strategy=strategy.name,
+                  stage=stage.name, tool_batches=batches)
+        self.control.check()
+        outcome = invoke()
+        self.control.check()
+        if not isinstance(outcome, (Stage, Reply)):
+            raise TypeError("A strategy step must return a Stage or Reply.")
+        return outcome
+
+    def drive(self, strategy, resume, *, advance, accept):
+        stage = Stage("start") if resume is None else replace(resume.stage, wait_for=None)
+        while True:
+            self.control.check()
+            if self.save is not None:
+                self.save(self.capture(strategy.name, stage))
+            # Capture a separate snapshot if the callback kept a copy or requested a pause.
+            if stage.wait_for is not None:
+                self.waiting = self.capture(strategy.name, stage)
+                self.emit("run_waiting", stage=stage.name, wait_for=stage.wait_for)
+                raise RunStopped("waiting")
+            if self.control.pausing:
+                self.pause(self.capture(strategy.name, stage))
+            outcome = advance(strategy, stage)
+            if isinstance(outcome, Stage):
+                stage = outcome
+            elif accept(outcome):
+                return outcome
+
+
+def parallel(branches, delegate, workers):
     """Load the pool only when a workflow actually requests parallel reads."""
     from concurrent.futures import ThreadPoolExecutor
+
+    if type(workers) is not int or workers < 1:
+        raise ValueError("Expected positive worker limit")
+    entries = tuple(branches)
+    if len({task.task_id for _, task in entries}) != len(entries):
+        raise ValueError("Child task IDs must be unique")
+
+    def run(item):
+        return delegate(*item, _parallel=True)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return tuple(pool.map(run, entries))

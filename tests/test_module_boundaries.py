@@ -4,6 +4,15 @@ import unittest
 
 
 class ModuleBoundaryTests(unittest.TestCase):
+    def test_runtime_facade_and_checkpoint_tags_stay_compatible(self):
+        from arcloom import Checkpoint, Harness, Run, Stage, execution, runtime
+
+        self.assertIs(Harness, runtime.Harness)
+        self.assertIs(Run, runtime.Run)
+        self.assertIs(Run, execution.Run)
+        self.assertEqual(Checkpoint.__module__, "arcloom.contracts")
+        self.assertEqual(Stage.__module__, "arcloom.strategies")
+
     def test_tool_validation_has_one_implementation(self):
         from arcloom import runtime, tool_calls
 

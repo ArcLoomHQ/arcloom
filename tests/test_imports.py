@@ -34,6 +34,22 @@ driver = Driver('direct', '1', (), (), lambda view: Finish(view.request))
 assert driver.advance(View('demo', 'start')).answer == 'demo'
 """)
 
+    def test_parts_can_be_imported_without_loading_the_host(self):
+        self.check_fresh("""
+import sys
+from arcloom.budget import TreeBudget
+from arcloom.delivery import Delivery
+from arcloom.dispatch import Scheduler
+from arcloom.model_calls import request_model
+from arcloom.tool_calls import execute_tool
+assert "arcloom.execution" not in sys.modules
+from arcloom.execution import Run
+assert "arcloom.runtime" not in sys.modules
+assert "arcloom.profiles" not in sys.modules
+from arcloom.runtime import Run as legacy_run
+assert legacy_run is Run
+""")
+
     def test_symbol_lookup_and_introspection_are_lazy(self):
         self.check_fresh("""
 import sys

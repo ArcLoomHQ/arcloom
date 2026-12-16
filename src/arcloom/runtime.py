@@ -1,40 +1,31 @@
-"""Run a task using an explicitly assembled set of components."""
+"""Assemble a reusable host, check resume compatibility and own the root lifecycle."""
 
 from __future__ import annotations
 
 from contextlib import ExitStack
 from hashlib import sha256
 import json
-from copy import deepcopy
-from dataclasses import replace
 from time import perf_counter
-from typing import Callable, Mapping, Optional, Union
-from uuid import uuid4
+from typing import Callable, Mapping, Optional
 
-from .budget import RunBudget
 from .contracts import (
-    Action, Checkpoint, ContextBuilder, ContextPolicy, Failure, Feedback, FinishCheck,
-    HistoryEntry, Limits, Model,
-    Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
-    LinkedObservation,
+    Checkpoint, ContextBuilder, ContextPolicy, Failure, FinishCheck, Limits, Model, RetryPolicy,
+    RunResult, Task, Tool,
 )
-from .control import activate, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
-from .dispatch import Frame, ToolSelections, parallel
+from .control import activate, RunControl, RunStopped, ToolAccess, TreeLimits
 from .drivers import capabilities_of
+from .execution import Run, ToolRecovery
 from .host import HostStrategy, StrategyFactory, resolve_driver, resolve_services
 from .loops import AgentLoop, driver_stamp
-from .model_calls import build_plan, check_plan, model_action, request_model, route
-from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
+from .plugins import PluginSelection, resolve_plugins
 from .services import Extension, StateStoreFactory, ToolExecutor
-from .shared.attempts import AttemptLog, elapsed_ms
-from .shared.extensions import extend
-from .snapshots import Receipts, snapshot
-from .strategies import ExecutionStrategy, Stage
-from .tool_calls import bind_tool, execute_tool, prepare_tool, valid_arguments, validated_call
-from .trace import RunTrace, TraceEvent
+from .shared.attempts import elapsed_ms
+from .snapshots import snapshot
+from .strategies import Stage
+from .tool_calls import valid_arguments as valid_arguments
+from .trace import TraceEvent
 
 HARNESS_VERSION = "arcloom@12"
-ToolRecovery = Callable[[Tool, Mapping[str, object]], Optional[Mapping[str, object]]]
 
 
 def no_retry(failure: Failure, attempt: int) -> bool:
@@ -219,22 +210,7 @@ class Harness:
             if resume is not None:
                 session.emit("run_resumed", previous_run_id=resume.run_id, stage=resume.stage.name)
             with lifetime:
-                if self.plugins:
-                    session._mount_plugins(lifetime)
-                if driver is not None:
-                    instance = driver.build() if isinstance(driver, StrategyFactory) else driver
-                    reply = session._drive(instance, resume)
-                else:
-                    assert self.loop is not None
-                    if on_checkpoint is not None:
-                        on_checkpoint(session._point(self.loop.name, Stage("start")))
-                    if session.control.pausing:
-                        session.loop_boundary(Stage("start"))
-                    reply = self.loop.run(session)
-                    if not session._accept_delivery(reply):
-                        # Re-entering a run-only driver may duplicate a write.
-                        session.control.check()
-                        raise RunStopped("failed")
+                reply = session.execute(driver, resume, lifetime)
                 session.control.check()
         except RunStopped as stopped:
             return session.finish(str(stopped), cleanup_ms=lifetime.cleanup_ms)
@@ -243,361 +219,3 @@ class Harness:
             session.emit_end("component_error", lifetime.cleanup_ms)
             raise
         return session.finish(reply.status, reply.text, cleanup_ms=lifetime.cleanup_ms)
-
-
-class Run:
-    """Provide one run's state, budgets and event stream to the chosen driver."""
-
-    def __init__(
-        self, harness: Harness, task: Task, *, resume: Optional[Checkpoint] = None,
-        event: Optional[Mapping[str, object]] = None,
-        on_checkpoint: Optional[Callable[[Checkpoint], None]] = None,
-        recover_tool: Optional[ToolRecovery] = None,
-        control: Optional[RunControl] = None,
-        _parent=None, _parallel=False,
-    ) -> None:
-        self.control = control if control is not None else RunControl()
-        self._harness = harness
-        self.frame = Frame(task, harness.driver_capabilities)
-        self._checked: Optional[tuple[Reply, bool, Optional[State]]] = None
-        self.run_id = uuid4().hex
-        self.event = event
-        self._on_checkpoint = on_checkpoint
-        self._recover_tool = recover_tool
-        self._waiting: Optional[Checkpoint] = None
-        self.selections = ToolSelections(self.control.select_tools, resume)
-        self.receipts = Receipts(resume.effects if resume else ())
-        self.is_root = _parent is None
-        self._parallel = _parallel or bool(_parent and _parent._parallel)
-        self._lineage = (*(_parent._lineage if _parent else ()), harness.profile)
-        tree = _parent.budget.tree if _parent else TreeBudget(harness.tree_limits, resume)
-        self.budget = RunBudget(harness.limits, tree, resume)
-        self.trace = RunTrace(harness.trace, self.run_id, self.budget.snapshot if on_checkpoint is not None else None,
-                              _parent.trace if _parent else None)
-        self._started = perf_counter()
-        self._boundary = 'start'
-        self._store = harness.state_store(self.run_id, task)
-        if resume is not None:
-            self._store.save(resume.state)
-        self._components = RunComponents(
-            dict(harness.tools), list(harness.extensions), list(harness.finish_checks),
-        )
-
-    @property
-    def task(self) -> Task:
-        return self.frame.task
-
-    def _point(self, driver: str, stage: Stage) -> Checkpoint:
-        return Checkpoint(
-            self.run_id, self._harness.profile, driver, snapshot(self.state), snapshot(stage),
-            self._harness.limits, identity=self._harness._identity(), effects=self.receipts.export(),
-            scope_key=self._harness.scope_key, tool_selections=self.selections.snapshot(),
-            **self.budget.snapshot(),
-        )
-
-    def loop_boundary(self, stage: Stage) -> None:
-        """Check cancellation and acknowledge a pending pause in a direct loop.
-
-        A loop declaring step_checkpoints calls this before each safe step.
-        On resume the host calls step with the saved stage instead of run.
-        """
-        self.control.check()
-        if not self.control.pausing:
-            return
-        loop = self._harness.loop
-        if loop is None or self.frame.path or not self.frame.capabilities.step_checkpoints:
-            raise ValueError("This loop does not provide a safe pause boundary")
-        self._pause(self._point(loop.name, stage))
-
-    def _pause(self, point: Checkpoint) -> None:
-        self._waiting = point
-        self.emit("run_paused", stage=point.stage.name)
-        raise RunStopped("paused")
-
-    def _drive(self, strategy: ExecutionStrategy, resume: Optional[Checkpoint]) -> Reply:
-        stage = Stage("start") if resume is None else replace(resume.stage, wait_for=None)
-        while True:
-            self.control.check()
-            if self._on_checkpoint is not None or stage.wait_for is not None or self.control.pausing:
-                point = self._point(strategy.name, stage)
-                if self._on_checkpoint is not None:
-                    self._on_checkpoint(point)
-                    # A callback can request a pause. Rebuild only a second recipient's copy.
-                    if stage.wait_for is not None or self.control.pausing:
-                        point = self._point(strategy.name, stage)
-                if stage.wait_for is not None:
-                    self._waiting = point
-                    self.emit("run_waiting", stage=stage.name, wait_for=stage.wait_for)
-                    raise RunStopped("waiting")
-                if self.control.pausing:
-                    self._pause(point)
-            outcome = self._dispatch(strategy, stage)
-            if isinstance(outcome, Stage):
-                stage = outcome
-            elif self._accept_delivery(outcome):
-                return outcome
-
-    def _dispatch(self, strategy: ExecutionStrategy, stage: Stage) -> Union[Stage, Reply]:
-        self._checked = None
-        self._boundary = 'strategy'
-        self.control.check()
-        dispatch = self.budget.charge_strategy()
-        self.emit(
-            "strategy_step", strategy_step=dispatch, strategy=strategy.name,
-            stage=stage.name, tool_batches=self.frame.capabilities.tool_batches,
-        )
-        self.control.check()
-        outcome = strategy.step(self, stage)
-        self.control.check()
-        if not isinstance(outcome, (Stage, Reply)):
-            raise TypeError("A strategy step must return a Stage or Reply.")
-        return outcome
-
-    def step_child(
-        self, strategy: ExecutionStrategy, stage: Stage, *, request: str, slot: str, history_start: int,
-    ) -> Union[Stage, Reply]:
-        """Advance one synchronous child step under the current budgets and plugin lifetime.
-
-        Pass the same request, trace slot and parent-relative history offset on each
-        step of a child. The parent owns the returned stage or intermediate reply.
-        Invalid scope arguments raise ValueError. Only the outer reply is checked.
-        """
-        if not isinstance(request, str) or not isinstance(slot, str) or not slot.strip():
-            raise ValueError("A child needs a text request and a non-empty trace slot.")
-        if type(history_start) is not int or not 0 <= history_start <= len(self.state.history):
-            raise ValueError("Child history_start must be a valid offset in the parent's history.")
-        parent = self.frame
-        self.frame = parent.child(strategy, request, slot, history_start)
-        outcome = None
-        try:
-            outcome = self._dispatch(strategy, stage)
-            return outcome
-        finally:
-            if not isinstance(outcome, Stage):
-                self.selections.leave(self.frame.path)
-            self.frame = parent
-
-    def _mount_plugins(self, lifetime: ExitStack) -> None:
-        mount_plugins(self._harness.plugins, self._components, lifetime)
-        self.emit(
-            "plugins_ready",
-            tools={name: tool.version for name, tool in self._components.tools.items()},
-            extensions=[extension.name for extension in self._components.extensions],
-            finish_checks=[check.name for check in self._components.finish_checks],
-        )
-
-    @property
-    def state(self) -> State:
-        return self.frame.view(self._store.load())
-
-    def _append_history(self, entry: HistoryEntry) -> None:
-        state = self._store.load()
-        self._store.save(replace(state, history=state.history + (entry,)))
-        self.emit("state_updated", step=self.budget.steps, entries=len(state.history) + 1)
-
-    def emit(self, kind: str, **details: object) -> None:
-        self.trace.emit(kind, self.task.task_id, self.frame.path, details)
-
-    def emit_end(self, status: str, cleanup_ms=None) -> None:
-        source = self.control.source
-        if status == "timeout":
-            source = "deadline"
-        elif status.endswith("_limit"):
-            source = "budget"
-        self.emit(
-            "run_finished", cleanup_ms=cleanup_ms, status=status, stop_reason=self.control.reason or (status if source else None),
-            stop_source=source,
-            stop_requested_at=self.control.requested_at, boundary=self._boundary,
-            effects=list(self.receipts.export()), steps=self.budget.steps, tool_calls=self.budget.tool_calls,
-            strategy_steps=self.budget.strategy_steps, elapsed_ms=elapsed_ms(self._started),
-            **self.budget.tree.snapshot(),
-            **({"quota": {key: value for key, value in self.control.account.report().items()
-                          if key != "services"}} if self.control.account and self.is_root else {}),
-        )
-
-    def finish(self, status: str, answer: Optional[str] = None, *, cleanup_ms=None) -> RunResult:
-        self.emit_end(status, cleanup_ms)
-        return RunResult(
-            self.run_id, status, self.state, self.budget.steps, self.budget.tool_calls, answer,
-            strategy_steps=self.budget.strategy_steps, checkpoint=self._waiting,
-            effects=self.receipts.export(), stop_reason=self.control.reason,
-            **self.budget.tree.snapshot(),
-        )
-
-    def decide(self, *, feedback: Optional[Feedback] = None, include_tools: bool = True) -> Action:
-        """Ask the model with per-call guidance and optional tool descriptions.
-
-        The strategy still decides whether to execute a returned tool request.
-        """
-        self._checked = None
-        harness = self._harness
-        self.control.check()
-        if harness.model is None:
-            raise ValueError("Run.decide requires a model in the profile.")
-
-        def fallback(previous, following, delay):
-            self.control.check()
-            self.emit("model_fallback", previous=previous, next=following, delay=delay)
-            if delay:
-                self.control.wait(delay)
-
-        def attempt(model):
-            return self._decide_with(model, feedback, include_tools)
-
-        return route(harness.model, self.task, attempt, fallback)
-
-    def _decide_with(self, model: Model, feedback, include_tools) -> Action:
-        harness = self._harness
-        self._boundary = "model"
-        self.control.check()
-        step = self.budget.next_model_step()
-        if not self.control.policy.permits("model", model.name):
-            raise RunStopped("model_forbidden")
-        specs = harness.access.visible(tool.spec for tool in self._components.tools.values()) if include_tools else ()
-        specs = self.selections.visible(self.frame, specs, include_tools)
-        log = AttemptLog(self.run_id, step, self.emit, self.trace.usage is not None)
-        plan = build_plan(
-            model, self.state, specs, builder=harness.context_builder, policy=harness.context_policy,
-            feedback=feedback, extensions=self._components.extensions, log=log,
-        )
-        started = check_plan(plan, metered=harness.context_policy is not None, model=model,
-                             tree=self.budget.tree, check=self.control.check, log=log)
-        if not self.control.policy.permits("model", model.name):
-            raise RunStopped("model_forbidden")
-        self.control.check()
-
-        def forward(text):
-            self.control.delta(text, origin={"run_id": self.run_id, "step": step, "model": model.name})
-
-        raw, transport = request_model(
-            model, plan.context, log=log,
-            budget=self.budget, check=self.control.check, forward=forward, started=started,
-        )
-        return model_action(raw, transport, model=model, log=log, started=started,
-                            extensions=self._components.extensions, allow_batches=self.frame.capabilities.tool_batches)
-
-    def delegate_many(self, branches, *, workers=4):
-        """Run bounded reads in input order. Tools must declare read and parallel_safe."""
-        if type(workers) is not int or workers < 1:
-            raise ValueError("Expected positive worker limit")
-        entries = tuple(branches)
-        if len({task.task_id for _, task in entries}) != len(entries):
-            raise ValueError("Child task IDs must be unique")
-
-        def run(item):
-            return self.delegate(*item, _parallel=True)
-
-        return parallel(entries, run, workers)
-
-    def delegate(self, profile, task: Task, *, resume=None, event=None, _parallel=False) -> RunResult:
-        """Run one synchronous child with independent state and an explicit tool scope."""
-        self._checked = None
-        self.control.check()
-        if self.budget.tree.limits is None or profile.access.allow is None:
-            raise ToolFailure("delegation_scope_required")
-        if len(self._lineage) > self.budget.tree.limits.max_depth or profile.name in self._lineage:
-            raise ToolFailure("delegation_depth")
-        if not self.control.policy.permits("delegate", (profile, task)):
-            raise ToolFailure("delegation_denied")
-        self.emit("child_started", profile=profile.name)
-        child = profile.build(self._harness.trace).run(
-            task, control=self.control, _parent=self, resume=resume, event=event, _parallel=_parallel,
-        )
-        self.receipts.merge(child.effects)
-        self.emit("child_finished", child_run_id=child.run_id, status=child.status,
-                  steps=child.steps, tool_calls=child.tool_calls)
-        return child
-
-    def call_tool(self, call: ToolCall) -> Observation:
-        self._checked = None
-        self._boundary = 'tool'
-        self.control.check()
-        if self._recover_tool is None:
-            self.budget.charge_action()
-        observation = self._execute_tool(call)
-        observation = extend(
-            self._components.extensions, "after_tool", observation, self.budget.steps, self.emit,
-        )
-        if call.call_id:
-            observation = LinkedObservation(observation.tool, observation.result, observation.failure,
-                                            call.call_id, call.name, deepcopy(call.arguments))
-        self._append_history(observation)
-        return observation
-
-    def _reject(self, call: ToolCall, failure: Failure) -> Observation:
-        if self._recover_tool is not None:
-            self.budget.charge_action()
-        self.emit("tool_rejected", step=self.budget.steps, tool=call.name, code=failure.code)
-        return Observation(call.name, failure=failure)
-
-    def _execute_tool(self, call: ToolCall) -> Observation:
-        harness = self._harness
-        step = self.budget.steps
-        call, rejection = prepare_tool(self._components.extensions, call, step, self.emit)
-        if rejection is not None:
-            return self._reject(call, rejection)
-        tool = self._components.tools.get(call.name)
-
-        def permits(name):
-            return self.selections.permits(self.frame, name, harness.access, self._components.tools.values())
-
-        call, rejection = validated_call(tool, call, parallel=self._parallel, permits=permits,
-                                         authorize=self.control.policy.permits_tool)
-        if rejection is not None:
-            return self._reject(call, rejection)
-        if self._recover_tool is not None:
-            result = self._recover_tool(tool, dict(call.arguments))
-            if result is not None:
-                self.emit("tool_recovered", step=step, tool=call.name, fields=sorted(result))
-                return Observation(call.name, result=dict(result))
-            self.budget.charge_action()
-
-        tool = bind_tool(tool, self.delegate)
-        return execute_tool(
-            tool, call, log=AttemptLog(self.run_id, step, self.emit, self.trace.usage is not None),
-            executor=harness.executor, budget=self.budget, receipts=self.receipts, check=self.control.check,
-            reject=self.control.policy.rejection, retry=harness.retry_policy.should_retry,
-        )
-
-    def _accept_delivery(self, reply: Reply) -> bool:
-        """Consume an explicit verdict once, in the same run and dispatch only."""
-        self.control.check()
-        if not isinstance(reply, Reply):
-            raise TypeError("A loop must return a Reply")
-        checked, self._checked = self._checked, None
-        if not self._components.finish_checks:
-            return True
-        if checked is not None and checked[0] == reply:
-            if not checked[1]:
-                return False
-            if checked[2] is not None and checked[2] == self.state:
-                return True
-        return self._check_reply(self.state, reply)
-
-    def check_finish(self, reply: Reply) -> bool:
-        """Check explicitly from a driver. No new dispatch may reuse this verdict."""
-        self.control.check()
-        self._checked = None
-        if not self._components.finish_checks:
-            return True
-        state = self.state
-        # Frozen observations can still contain mutable result dictionaries.
-        # Only an explicit, root-level check can be reused at handoff.
-        try:
-            snapshot = deepcopy(state) if not self.frame.path else None
-        except (TypeError, ValueError, RecursionError):
-            # An opaque tool value may not support copying. Recheck on return.
-            snapshot = None
-        accepted = self._check_reply(state, reply)
-        if not self.frame.path:
-            self._checked = (reply, accepted, snapshot if accepted else None)
-        return accepted
-
-    def _check_reply(self, state: State, reply: Reply) -> bool:
-        for check in self._components.finish_checks:
-            feedback = check.check(state, reply)
-            self.emit("finish_checked", step=self.budget.steps, check=check.name, accepted=feedback is None)
-            if feedback is not None:
-                self._append_history(feedback)
-                return False
-        return True
