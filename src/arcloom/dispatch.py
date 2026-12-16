@@ -73,3 +73,11 @@ class ToolSelections:
         if self.selector is None:
             return None
         return tuple((path, tuple(sorted(names))) for path, names in sorted(self.choices.items()))
+
+
+def parallel(entries, run, workers):
+    """Load the pool only when a workflow actually requests parallel reads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return tuple(pool.map(run, entries))

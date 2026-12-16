@@ -1,12 +1,70 @@
-"""Physical tool attempts after argument validation and optional recovery."""
+"""Prepare, authorize and execute attempts for one tool request."""
 
 from copy import deepcopy
+from dataclasses import replace
 from time import perf_counter
 
-from .contracts import Failure, Observation, ToolFailure, ToolInvocation
-from .control import RunStopped
+from .contracts import Failure, Observation, Tool, ToolCall, ToolFailure, ToolInvocation
+from .control import Delegation, RunStopped
 from .shared.admission import reserve
 from .shared.attempts import elapsed_ms
+
+
+def valid_arguments(tool: Tool, call: ToolCall) -> bool:
+    declared = {argument.name: argument for argument in tool.spec.arguments}
+    if call.arguments.keys() - declared.keys():
+        return False
+    for name, argument in declared.items():
+        if name not in call.arguments:
+            if argument.required:
+                return False
+        elif type(call.arguments[name]) is not argument.type:
+            return False
+    return True
+
+
+def prepare_tool(extensions, call, step, emit):
+    """Keep the last rewritten name if a subsequent extension refuses the call."""
+    for extension in extensions:
+        if extension.before_tool is not None:
+            outcome = extension.before_tool(call)
+            if isinstance(outcome, Failure):
+                return call, outcome
+            call = outcome
+            emit("extension_applied", step=step, point="before_tool", name=extension.name)
+    return call, None
+
+
+def bind_tool(tool, delegate):
+    """Bind a child workflow without giving the executor a Run."""
+    target = tool.execute
+    if not isinstance(target, Delegation):
+        return tool
+
+    def dispatch(arguments, invocation):
+        child = delegate(target.profile, target.task(arguments, invocation))
+        if child.status in ("cancelled", "timeout"):
+            raise RunStopped(child.status)
+        return target.project(child)
+
+    return replace(tool, execute=dispatch)
+
+
+def validated_call(tool, call, *, parallel, permits, authorize):
+    """Only copy the arguments after name and scope checks have passed."""
+    if tool is None:
+        return call, Failure("unknown_tool")
+    if parallel and (tool.effect != "read" or not tool.parallel_safe):
+        return call, Failure("parallel_tool_forbidden")
+    if not permits(call.name):
+        return call, Failure("tool_forbidden")
+    call = deepcopy(call)
+    if not valid_arguments(tool, call) or (tool.validate_input is not None
+                                           and not tool.validate_input(deepcopy(call.arguments))):
+        return call, Failure("invalid_arguments")
+    if not authorize(call):
+        return call, Failure("tool_forbidden")
+    return call, None
 
 
 def invoke_tool(executor, tool, arguments, invocation):

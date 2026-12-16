@@ -4,6 +4,11 @@ import unittest
 
 
 class ModuleBoundaryTests(unittest.TestCase):
+    def test_tool_validation_has_one_implementation(self):
+        from arcloom import runtime, tool_calls
+
+        self.assertIs(runtime.valid_arguments, tool_calls.valid_arguments)
+
     def test_control_imports_keep_one_signal_and_one_tree_ledger(self):
         from arcloom import RunControl, TreeLimits, current_control
         from arcloom import budget, control, signals

@@ -11,26 +11,26 @@ from time import perf_counter
 from typing import Callable, Mapping, Optional, Union
 from uuid import uuid4
 
-from . import _adapters
 from .budget import RunBudget
 from .contracts import (
-    Action, Checkpoint, ContextBuilder, ContextOverflow, ContextPolicy, Failure, Feedback, FinishCheck,
+    Action, Checkpoint, ContextBuilder, ContextPolicy, Failure, Feedback, FinishCheck,
     HistoryEntry, Limits, Model,
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
-    ToolBatch, LinkedObservation,
+    LinkedObservation,
 )
 from .control import activate, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
-from .dispatch import Frame, ToolSelections
+from .dispatch import Frame, ToolSelections, parallel
 from .drivers import capabilities_of
 from .host import HostStrategy, StrategyFactory, resolve_driver, resolve_services
 from .loops import AgentLoop, driver_stamp
-from .model_calls import request_model
+from .model_calls import build_plan, check_plan, model_action, request_model, route
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
 from .services import Extension, StateStoreFactory, ToolExecutor
 from .shared.attempts import AttemptLog, elapsed_ms
+from .shared.extensions import extend
 from .snapshots import Receipts, snapshot
 from .strategies import ExecutionStrategy, Stage
-from .tool_calls import execute_tool
+from .tool_calls import bind_tool, execute_tool, prepare_tool, valid_arguments, validated_call
 from .trace import RunTrace, TraceEvent
 
 HARNESS_VERSION = "arcloom@12"
@@ -444,7 +444,7 @@ class Run:
         def attempt(model):
             return self._decide_with(model, feedback, include_tools)
 
-        return _adapters.route(harness.model, self.task, attempt, fallback)
+        return route(harness.model, self.task, attempt, fallback)
 
     def _decide_with(self, model: Model, feedback, include_tools) -> Action:
         harness = self._harness
@@ -455,30 +455,13 @@ class Run:
             raise RunStopped("model_forbidden")
         specs = harness.access.visible(tool.spec for tool in self._components.tools.values()) if include_tools else ()
         specs = self.selections.visible(self.frame, specs, include_tools)
-        try:
-            plan = _adapters.prepare_context(
-                harness.context_builder, harness.context_policy, self.state, specs,
-                feedback=feedback, extensions=self._components.extensions, model=model,
-                run_id=self.run_id, step=step, emit=self.emit,
-            )
-        except ContextOverflow as error:
-            self.emit("context_rejected", step=step, budget=dict(error.report))
-            raise RunStopped("context_limit") from error
-        context, context_info = plan.context, {}
-        if harness.context_policy is not None:
-            context_info["budget"] = dict(plan.report)
-            summary = plan.report.get("summary_model")
-            if summary:
-                self.budget.tree.settle_summary(summary)
-        self.control.check()
-        if context.messages or context.references:
-            context_info.update(messages=len(context.messages), references=len(context.references))
-        self.emit("context_built", model=model.name, step=step, entries=len(context.history), **context_info)
-        started = perf_counter()
-        self.control.check()
-        if plan.revalidate is not None and not plan.revalidate():
-            self.emit("context_revoked", step=step)
-            raise RunStopped("context_revoked")
+        log = AttemptLog(self.run_id, step, self.emit, self.trace.usage is not None)
+        plan = build_plan(
+            model, self.state, specs, builder=harness.context_builder, policy=harness.context_policy,
+            feedback=feedback, extensions=self._components.extensions, log=log,
+        )
+        started = check_plan(plan, metered=harness.context_policy is not None, model=model,
+                             tree=self.budget.tree, check=self.control.check, log=log)
         if not self.control.policy.permits("model", model.name):
             raise RunStopped("model_forbidden")
         self.control.check()
@@ -487,30 +470,11 @@ class Run:
             self.control.delta(text, origin={"run_id": self.run_id, "step": step, "model": model.name})
 
         raw, transport = request_model(
-            model, context, log=AttemptLog(self.run_id, step, self.emit, self.trace.usage is not None),
+            model, plan.context, log=log,
             budget=self.budget, check=self.control.check, forward=forward, started=started,
         )
-        try:
-            decision = _adapters.extend(self._components.extensions, "after_model", raw, step, self.emit)
-            action = decision.action
-        except Exception as error:
-            self.emit("model_interrupted", model=model.name, step=step, **transport, code=type(error).__name__,
-                      input_tokens=raw.input_tokens, output_tokens=raw.output_tokens,
-                      cached_input_tokens=raw.cached_input_tokens, elapsed_ms=elapsed_ms(started))
-            raise
-        usage = dict(model=model.name, step=step, input_tokens=raw.input_tokens,
-                     output_tokens=raw.output_tokens, cached_input_tokens=raw.cached_input_tokens,
-                     elapsed_ms=elapsed_ms(started), **transport)
-        if isinstance(action, ToolBatch) and not self.frame.capabilities.tool_batches:
-            # Keep the established error code. Each physical attempt has one outcome.
-            self.emit("model_failed", code="batch_requires_tool_loop", **usage)
-            raise RunStopped("model_error")
-        if not isinstance(action, (ToolCall, ToolBatch, Reply)):
-            self.emit("model_failed", code="invalid_action", **usage)
-            raise RunStopped("model_error")
-        self.emit("model_decided", action=type(action).__name__,
-                  tool=action.name if isinstance(action, ToolCall) else None, **usage)
-        return action
+        return model_action(raw, transport, model=model, log=log, started=started,
+                            extensions=self._components.extensions, allow_batches=self.frame.capabilities.tool_batches)
 
     def delegate_many(self, branches, *, workers=4):
         """Run bounded reads in input order. Tools must declare read and parallel_safe."""
@@ -523,7 +487,7 @@ class Run:
         def run(item):
             return self.delegate(*item, _parallel=True)
 
-        return _adapters.parallel(entries, run, workers)
+        return parallel(entries, run, workers)
 
     def delegate(self, profile, task: Task, *, resume=None, event=None, _parallel=False) -> RunResult:
         """Run one synchronous child with independent state and an explicit tool scope."""
@@ -551,7 +515,7 @@ class Run:
         if self._recover_tool is None:
             self.budget.charge_action()
         observation = self._execute_tool(call)
-        observation = _adapters.extend(
+        observation = extend(
             self._components.extensions, "after_tool", observation, self.budget.steps, self.emit,
         )
         if call.call_id:
@@ -569,22 +533,18 @@ class Run:
     def _execute_tool(self, call: ToolCall) -> Observation:
         harness = self._harness
         step = self.budget.steps
-        call, rejection = _adapters.prepare_tool(self._components.extensions, call, step, self.emit)
+        call, rejection = prepare_tool(self._components.extensions, call, step, self.emit)
         if rejection is not None:
             return self._reject(call, rejection)
         tool = self._components.tools.get(call.name)
-        if tool is None:
-            return self._reject(call, Failure("unknown_tool"))
-        if self._parallel and (tool.effect != "read" or not tool.parallel_safe):
-            return self._reject(call, Failure("parallel_tool_forbidden"))
-        if not self.selections.permits(self.frame, call.name, harness.access, self._components.tools.values()):
-            return self._reject(call, Failure("tool_forbidden"))
-        call = deepcopy(call)
-        if not valid_arguments(tool, call) or (tool.validate_input is not None
-                                               and not tool.validate_input(deepcopy(call.arguments))):
-            return self._reject(call, Failure("invalid_arguments"))
-        if not self.control.policy.permits_tool(call):
-            return self._reject(call, Failure("tool_forbidden"))
+
+        def permits(name):
+            return self.selections.permits(self.frame, name, harness.access, self._components.tools.values())
+
+        call, rejection = validated_call(tool, call, parallel=self._parallel, permits=permits,
+                                         authorize=self.control.policy.permits_tool)
+        if rejection is not None:
+            return self._reject(call, rejection)
         if self._recover_tool is not None:
             result = self._recover_tool(tool, dict(call.arguments))
             if result is not None:
@@ -592,7 +552,7 @@ class Run:
                 return Observation(call.name, result=dict(result))
             self.budget.charge_action()
 
-        tool = _adapters.bind_tool(tool, self.delegate)
+        tool = bind_tool(tool, self.delegate)
         return execute_tool(
             tool, call, log=AttemptLog(self.run_id, step, self.emit, self.trace.usage is not None),
             executor=harness.executor, budget=self.budget, receipts=self.receipts, check=self.control.check,
@@ -641,16 +601,3 @@ class Run:
                 self._append_history(feedback)
                 return False
         return True
-
-
-def valid_arguments(tool: Tool, call: ToolCall) -> bool:
-    declared = {argument.name: argument for argument in tool.spec.arguments}
-    if call.arguments.keys() - declared.keys():
-        return False
-    for name, argument in declared.items():
-        if name not in call.arguments:
-            if argument.required:
-                return False
-        elif type(call.arguments[name]) is not argument.type:
-            return False
-    return True
