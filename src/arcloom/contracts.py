@@ -260,8 +260,18 @@ class Checkpoint:
     format_version: int = 2
     identity: str = ""
     effects: tuple[Mapping[str, object], ...] = ()
+    # None means no selector (also the legacy wire default). An empty choice denies all.
+    tool_selections: Optional[tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self):
+        if self.tool_selections is not None:
+            paths = set()
+            for path, names in self.tool_selections:
+                if (type(path) is not tuple or type(names) is not tuple
+                        or not all(isinstance(name, str) and name.strip() for name in path + names)
+                        or path in paths or len(names) != len(set(names))):
+                    raise ValueError("Invalid tool selection in checkpoint")
+                paths.add(path)
         counts = (self.steps, self.tool_calls, self.tool_actions, self.strategy_steps, self.tree_steps, self.tree_tool_calls,
                   self.tree_tokens, self.missing_usage)
         if any(type(value) is not int or value < 0 for value in counts):

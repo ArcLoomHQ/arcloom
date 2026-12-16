@@ -21,6 +21,7 @@ from .contracts import (
 )
 from .control import activate, measure_attempt, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
 from ._admission import reserve
+from .dispatch import Frame, ToolSelections
 from .drivers import capabilities_of
 from .host import resolve_driver, resolve_services
 from .loops import AgentLoop, driver_stamp
@@ -251,15 +252,14 @@ class Run:
     ) -> None:
         self.control = control if control is not None else RunControl()
         self._harness = harness
-        self._active_capabilities = harness.driver_capabilities
+        self.frame = Frame(task, harness.driver_capabilities)
         self._checked: Optional[tuple[Reply, bool, Optional[State]]] = None
         self.run_id = uuid4().hex
-        self.task = task
         self.event = event
         self._on_checkpoint = on_checkpoint
         self._recover_tool = recover_tool
         self._waiting: Optional[Checkpoint] = None
-        self._selected_tools = None
+        self.selections = ToolSelections(self.control.select_tools, resume)
         self._effects = list(deepcopy(resume.effects)) if resume else []
         self._parent = _parent
         self._root = _parent._root if _parent else self
@@ -279,11 +279,13 @@ class Run:
             self._tool_calls = resume.tool_calls
             self._tool_actions = resume.tool_actions
             self._strategy_steps = resume.strategy_steps
-        self._path: tuple[str, ...] = ()
-        self._history_start = 0
         self._components = RunComponents(
             dict(harness.tools), list(harness.extensions), list(harness.finish_checks),
         )
+
+    @property
+    def task(self) -> Task:
+        return self.frame.task
 
     def _point(self, driver: str, stage: Stage) -> Checkpoint:
         return Checkpoint(
@@ -291,6 +293,7 @@ class Run:
             self._harness.limits, self._steps, self._tool_calls, self._tool_actions, self._strategy_steps,
             identity=self._harness._identity(), effects=tuple(deepcopy(self._effects)), tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown,
             scope_key=self._harness.scope_key, tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
+            tool_selections=self.selections.snapshot(),
         )
 
     def loop_boundary(self, stage: Stage) -> None:
@@ -303,7 +306,7 @@ class Run:
         if not self.control.pausing:
             return
         loop = self._harness.loop
-        if loop is None or self._path or not self._active_capabilities.step_checkpoints:
+        if loop is None or self.frame.path or not self.frame.capabilities.step_checkpoints:
             raise ValueError("This loop does not provide a safe pause boundary")
         self._pause(self._point(loop.name, stage))
 
@@ -341,7 +344,7 @@ class Run:
         self._strategy_steps += 1
         self.emit(
             "strategy_step", strategy_step=self._strategy_steps, strategy=strategy.name,
-            stage=stage.name, tool_batches=self._active_capabilities.tool_batches,
+            stage=stage.name, tool_batches=self.frame.capabilities.tool_batches,
         )
         self.control.check()
         outcome = strategy.step(self, stage)
@@ -363,16 +366,16 @@ class Run:
             raise ValueError("A child needs a text request and a non-empty trace slot.")
         if type(history_start) is not int or not 0 <= history_start <= len(self.state.history):
             raise ValueError("Child history_start must be a valid offset in the parent's history.")
-        child_capabilities = capabilities_of(strategy)
-        parent = self.task, self._path, self._history_start, self._active_capabilities
-        self.task = replace(self.task, request=request)
-        self._active_capabilities = child_capabilities
-        self._path += (slot,)
-        self._history_start += history_start
+        parent = self.frame
+        self.frame = parent.child(strategy, request, slot, history_start)
+        outcome = None
         try:
-            return self._dispatch(strategy, stage)
+            outcome = self._dispatch(strategy, stage)
+            return outcome
         finally:
-            self.task, self._path, self._history_start, self._active_capabilities = parent
+            if not isinstance(outcome, Stage):
+                self.selections.leave(self.frame.path)
+            self.frame = parent
 
     def _mount_plugins(self, lifetime: ExitStack) -> None:
         mount_plugins(self._harness.plugins, self._components, lifetime)
@@ -385,10 +388,7 @@ class Run:
 
     @property
     def state(self) -> State:
-        state = self._store.load()
-        if self._path:
-            return State(self.task, state.history[self._history_start:])
-        return state
+        return self.frame.view(self._store.load())
 
     def _append_history(self, entry: HistoryEntry) -> None:
         state = self._store.load()
@@ -405,8 +405,8 @@ class Run:
                     tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
                     tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown,
                 )
-            if self._path or kind == "strategy_step":
-                details["path"] = list(self._path)
+            if self.frame.path or kind == "strategy_step":
+                details["path"] = list(self.frame.path)
             with self._tree.lock:
                 self._sequence += 1
                 self._harness.trace(TraceEvent(
@@ -472,15 +472,10 @@ class Run:
             raise RunStopped("step_limit")
         step = self._steps + 1
         self._tree.check_model()
-        specs = harness.access.visible(tool.spec for tool in self._components.tools.values()) if include_tools else ()
         if self.control.authorize is not None and not self.control.authorize("model", model.name):
             raise RunStopped("model_forbidden")
-        if self.control.select_tools is not None:
-            selected = tuple(self.control.select_tools(self.task, specs)) if include_tools else ()
-            if len(set(selected)) != len(selected) or not set(selected).issubset(s.name for s in specs):
-                raise ValueError("Tool selection must be a subset of visible tools")
-            self._selected_tools = frozenset(selected)
-            specs = tuple(spec for spec in specs if spec.name in self._selected_tools)
+        specs = harness.access.visible(tool.spec for tool in self._components.tools.values()) if include_tools else ()
+        specs = self.selections.visible(self.frame, specs, include_tools)
         try:
             plan = _adapters.prepare_context(
                 harness.context_builder, harness.context_policy, self.state, specs,
@@ -553,7 +548,7 @@ class Run:
         usage = dict(model=model.name, step=step, input_tokens=raw.input_tokens,
                      output_tokens=raw.output_tokens, cached_input_tokens=raw.cached_input_tokens,
                      elapsed_ms=elapsed_ms(started), **transport)
-        if isinstance(action, ToolBatch) and not self._active_capabilities.tool_batches:
+        if isinstance(action, ToolBatch) and not self.frame.capabilities.tool_batches:
             # Keep the established error code. Each physical attempt has one outcome.
             self.emit("model_failed", code="batch_requires_tool_loop", **usage)
             raise RunStopped("model_error")
@@ -635,7 +630,7 @@ class Run:
             return self._reject(call, Failure("unknown_tool"))
         if self._parallel and (tool.effect != "read" or not tool.parallel_safe):
             return self._reject(call, Failure("parallel_tool_forbidden"))
-        if not harness.access.permits(call.name) or (self._selected_tools is not None and call.name not in self._selected_tools):
+        if not self.selections.permits(self.frame, call.name, harness.access, self._components.tools.values()):
             return self._reject(call, Failure("tool_forbidden"))
         call = deepcopy(call)
         if not valid_arguments(tool, call) or (tool.validate_input is not None
@@ -737,12 +732,12 @@ class Run:
         # Frozen observations can still contain mutable result dictionaries.
         # Only an explicit, root-level check can be reused at handoff.
         try:
-            snapshot = deepcopy(state) if not self._path else None
+            snapshot = deepcopy(state) if not self.frame.path else None
         except (TypeError, ValueError, RecursionError):
             # An opaque tool value may not support copying. Recheck on return.
             snapshot = None
         accepted = self._check_reply(state, reply)
-        if not self._path:
+        if not self.frame.path:
             self._checked = (reply, accepted, snapshot if accepted else None)
         return accepted
 
