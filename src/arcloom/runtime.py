@@ -23,12 +23,12 @@ from .control import activate, measure_attempt, RunControl, RunStopped, ToolAcce
 from ._admission import reserve
 from .dispatch import Frame, ToolSelections
 from .drivers import capabilities_of
-from .host import resolve_driver, resolve_services
+from .host import HostStrategy, StrategyFactory, resolve_driver, resolve_services
 from .loops import AgentLoop, driver_stamp
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
 from .snapshots import Receipts, snapshot
 from .services import Extension, StateStoreFactory, ToolExecutor
-from .strategies import ExecutionStrategy, Stage, StrategySelection
+from .strategies import ExecutionStrategy, Stage
 from .trace import RunTrace, TraceEvent
 
 HARNESS_VERSION = "arcloom@11"
@@ -70,7 +70,7 @@ class Harness:
         extensions: tuple[Extension, ...] = (),
         profile: str = "custom",
         plugins: tuple[PluginSelection, ...] = (),
-        strategy: Optional[StrategySelection] = None,
+        strategy: Optional[HostStrategy] = None,
         context_policy: Optional[ContextPolicy] = None,
         access: ToolAccess = ToolAccess(),
         tree_limits: Optional[TreeLimits] = None,
@@ -84,7 +84,8 @@ class Harness:
         self.tree_limits = tree_limits
         self.scope_key = "" if tree_limits is None and access == ToolAccess() else repr((access, tree_limits))
         driver = self.strategy if self.strategy is not None else self.loop
-        self.driver_capabilities = capabilities_of(driver)
+        self.driver_capabilities = (driver.driver_capabilities if isinstance(driver, StrategyFactory)
+                                    else capabilities_of(driver))
         self.model = model
         self.tools = {tool.spec.name: tool for tool in tools}
         if len(self.tools) != len(tools):
@@ -219,7 +220,8 @@ class Harness:
                 if self.plugins:
                     session._mount_plugins(lifetime)
                 if driver is not None:
-                    reply = session._drive(driver, resume)
+                    instance = driver.build() if isinstance(driver, StrategyFactory) else driver
+                    reply = session._drive(instance, resume)
                 else:
                     assert self.loop is not None
                     if on_checkpoint is not None:

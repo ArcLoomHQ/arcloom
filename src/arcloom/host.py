@@ -3,15 +3,43 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
-from typing import Optional, TYPE_CHECKING
+from typing import Callable, Optional, TYPE_CHECKING, Union
 
 from .contracts import ContextBuilder, ContextPolicy, FullContext
+from .drivers import DriverCapabilities, capabilities_of
 from .loops import default_loop
 from .services import LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
-from .strategies import resolve_strategy
+from .strategies import ExecutionStrategy, StrategySelection, resolve_strategy
 
 if TYPE_CHECKING:
     from .profiles import Profile
+
+
+@dataclass(frozen=True)
+class StrategyFactory:
+    """Build one top-level strategy per run. Persist progress in Stage, not on the instance."""
+
+    name: str
+    create: Callable[[], ExecutionStrategy]
+    driver_capabilities: DriverCapabilities = DriverCapabilities()
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name.strip() or not callable(self.create):
+            raise ValueError("Expected a versioned strategy name and a factory")
+        if not isinstance(self.driver_capabilities, DriverCapabilities):
+            raise TypeError("Expected DriverCapabilities")
+
+    def build(self):
+        instance = self.create()
+        if isinstance(instance, str):
+            raise TypeError("A strategy factory must return an instance")
+        strategy = resolve_strategy(instance)
+        if strategy.name != self.name or capabilities_of(strategy) != self.driver_capabilities:
+            raise ValueError("Strategy instance does not match its factory declaration")
+        return strategy
+
+
+HostStrategy = Union[StrategySelection, StrategyFactory]
 
 
 @dataclass(frozen=True)
@@ -42,6 +70,8 @@ def resolve_driver(model, loop, strategy):
     """Perform legacy selection once, before identity and capabilities are read."""
     if loop is not None and strategy is not None:
         raise ValueError("Choose either loop or strategy for this run.")
+    if isinstance(strategy, StrategyFactory):
+        return None, strategy
     if strategy is not None:
         return None, resolve_strategy(strategy)
     return (loop if loop is not None else default_loop(model)), None

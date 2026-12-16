@@ -1,15 +1,15 @@
 """A profile is a named selection of compatible runtime services."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Callable, Optional
 
 from .control import ToolAccess, TreeLimits
 from .contracts import ContextBuilder, ContextPolicy, FinishCheck, Limits, Model, RetryPolicy, Tool
+from .host import HostStrategy
 from .loops import AgentLoop
 from .plugins import PluginSelection
 from .runtime import NO_RETRY, Harness
 from .services import Extension, StateStoreFactory, ToolExecutor
-from .strategies import StrategySelection
 from .trace import TraceEvent
 
 
@@ -27,16 +27,16 @@ class Profile:
     extensions: tuple[Extension, ...] = ()
     limits: Limits = Limits()
     plugins: tuple[PluginSelection, ...] = ()
-    strategy: Optional[StrategySelection] = None
+    strategy: Optional[HostStrategy] = None
     context_policy: Optional[ContextPolicy] = None
     access: ToolAccess = ToolAccess()
     tree_limits: Optional[TreeLimits] = None
 
+    def __post_init__(self):
+        # Freeze the composition, without copying caller-owned services or connections.
+        for key in ("tools", "finish_checks", "extensions", "plugins"):
+            object.__setattr__(self, key, tuple(getattr(self, key)))
+
     def build(self, trace: Optional[Callable[[TraceEvent], None]] = None) -> Harness:
-        return Harness(
-            self.model, self.tools, loop=self.loop, context_builder=self.context_builder,
-            state_store=self.state_store, executor=self.executor, retry_policy=self.retry_policy,
-            finish_checks=self.finish_checks, extensions=self.extensions, limits=self.limits,
-            profile=self.name, trace=trace, plugins=self.plugins, strategy=self.strategy,
-            context_policy=self.context_policy, access=self.access, tree_limits=self.tree_limits,
-        )
+        options = {item.name: getattr(self, item.name) for item in fields(Profile) if item.name != "name"}
+        return Harness(profile=self.name, trace=trace, **options)
