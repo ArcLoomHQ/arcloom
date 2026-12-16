@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol, Union
 
-from .. import keep_wire_name
+from .. import keep_wire_names
 from ..contracts import Reply, ToolCall, ToolBatch
 from .capabilities import DriverCapabilities
 from .strategies import Stage
@@ -68,5 +68,4 @@ def driver_stamp(tag, features: DriverCapabilities):
     return ["driver@1", features.tool_batches, features.step_checkpoints]
 
 
-# Keep the host fingerprint stable across the package move.
-keep_wire_name(ToolLoop, "loops")
+keep_wire_names("loops", ToolLoop)

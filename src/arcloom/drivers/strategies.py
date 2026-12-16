@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Protocol, Union, cast
 
-from .. import keep_wire_name
+from .. import keep_wire_names
 from ..contracts import Reply
 from ..extensions.discovery import load_entry_point
 
@@ -51,5 +51,4 @@ def resolve_strategy(choice: StrategySelection) -> ExecutionStrategy:
     return cast(ExecutionStrategy, strategy)
 
 
-# Keep durable checkpoint type tags stable across the package move.
-keep_wire_name(Stage, "strategies")
+keep_wire_names("strategies", Stage)

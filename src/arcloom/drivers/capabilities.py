@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from .. import keep_wire_names
+
 
 @dataclass(frozen=True)
 class DriverCapabilities:
@@ -31,3 +33,6 @@ def capabilities_of(driver) -> DriverCapabilities:
     if features.step_checkpoints and not callable(getattr(driver, "step", None)):
         raise TypeError("Step checkpoints require step(session, stage)")
     return features
+
+
+keep_wire_names("drivers", DriverCapabilities)

@@ -63,18 +63,23 @@ LEGACY_MODULES = {
 }
 MODULES = {
     "runtime", "profiles", "contracts", "services", "host", "drivers", "control", "execution",
-    "catalog", "discovery", "loops", "ports", "quota", "trace",
     "billing", "observability", "extensions", "calls",
 } | set(LEGACY_MODULES)
 
 
-def keep_wire_name(cls, previous):
-    """Let codecs, annotations and pickles resolve a historical type on first use."""
-    if LEGACY_MODULES[previous] != cls.__module__.removeprefix(__name__ + "."):
-        raise ValueError("The public type must be bound to its own implementation")
+def keep_wire_names(previous, *types):
+    """Preserve versioned type tags even when a package is imported by the new path."""
     alias = f"{__name__}.{previous}"
-    sys.modules.setdefault(alias, sys.modules[cls.__module__])
-    cls.__module__ = alias
+    for cls in types:
+        source = cls.__module__
+        if previous in LEGACY_MODULES:
+            if source != f"{__name__}.{LEGACY_MODULES[previous]}":
+                raise ValueError("Wire identity must reference the same implementation")
+            # Dataclass annotations and pickle also need the old module to be resolvable.
+            sys.modules.setdefault(alias, sys.modules[source])
+        elif not source.startswith(alias + "."):
+            raise ValueError("Expected an exported type from this subpackage")
+        cls.__module__ = alias
 
 
 def resolve_export(namespace, exports, name):

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 
+from .. import keep_wire_names
 from ..contracts import Reply, State, Task
 from ..drivers.capabilities import DriverCapabilities, capabilities_of
 from ..control.signals import RunStopped
@@ -161,3 +162,6 @@ def parallel(branches, delegate, workers):
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return tuple(pool.map(run, entries))
+
+
+keep_wire_names("dispatch", Frame)

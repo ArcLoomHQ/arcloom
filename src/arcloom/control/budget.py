@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Optional
 
+from .. import keep_wire_names
 from .signals import RunStopped
 
 
@@ -115,3 +116,6 @@ class TreeBudget:
         with self.lock:
             self.check_tool()
             self.tool_calls += 1
+
+
+keep_wire_names("budget", TreeLimits)

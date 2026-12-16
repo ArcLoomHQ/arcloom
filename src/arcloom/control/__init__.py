@@ -1,6 +1,7 @@
 """Control one running request and its tree of delegates."""
 
-from typing import TYPE_CHECKING
+# Historical dataclass annotations use these names in the public namespace.
+from typing import TYPE_CHECKING, Callable, Optional
 
 from .. import resolve_export
 

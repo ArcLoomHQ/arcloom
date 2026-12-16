@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from threading import RLock
 from typing import Callable, Mapping
 
+from .. import keep_wire_names
+
 
 @dataclass(frozen=True)
 class TraceEvent:
@@ -61,3 +63,6 @@ def stop_fields(control, status, root):
     if root and control.account:
         info["quota"] = {key: value for key, value in control.account.report().items() if key != "services"}
     return info
+
+
+keep_wire_names("trace", TraceEvent, AttemptLog)

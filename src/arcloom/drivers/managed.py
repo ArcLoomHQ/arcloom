@@ -10,7 +10,7 @@ import json
 import re
 from typing import Callable, Iterable, Optional, TYPE_CHECKING, Union
 
-from .. import keep_wire_name
+from .. import keep_wire_names
 from ..contracts import Reply, Task
 from ..control.control import RunStopped
 from ..extensions.discovery import load_entry_point
@@ -226,5 +226,4 @@ class Managed:
                      wait_for=intent.signal)
 
 
-# Keep the host fingerprint stable across the package move.
-keep_wire_name(Managed, "managed")
+keep_wire_names("managed", Managed, Service)

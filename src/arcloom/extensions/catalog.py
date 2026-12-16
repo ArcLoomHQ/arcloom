@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Callable
 
+from .. import keep_wire_names
 from ..contracts import Tool, ToolSpec
 from .plugins import Plugin
 
@@ -79,3 +80,6 @@ def _lazy(entry, lifetime):
 
     return Tool(entry.spec, entry.version, invoke, effect=entry.effect,
                 validate_input=entry.validate_input, validate_output=entry.validate_output)
+
+
+keep_wire_names("catalog", Entry)

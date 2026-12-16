@@ -7,6 +7,7 @@ from threading import RLock
 from time import monotonic
 from typing import Optional
 
+from .. import keep_wire_names
 from .admission import Ticket, is_amount, reserve as reserve
 from ..control.signals import RunStopped
 
@@ -138,3 +139,6 @@ class Account:
                         row["tokens"] += actual
                         row["cost"] += rate.cost(actual)
                         row["unknown"] += int(not known)
+
+
+keep_wire_names("quota", Limit, Rate)

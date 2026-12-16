@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Callable, NamedTuple, Optional, Union
 
+from .. import keep_wire_names
+
 
 DRIVER_API_VERSION = 1
 
@@ -57,3 +59,6 @@ class Driver:
     signals: tuple[str, ...]
     advance: Callable[[View], Intent]
     api: int = DRIVER_API_VERSION
+
+
+keep_wire_names("ports", Value, View, Call, Wait, Finish, Driver)

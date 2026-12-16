@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Callable, Union
 
+from .. import keep_wire_names
 from ..contracts import FinishCheck, Tool
 from .discovery import load_entry_point
 from ..services import Extension
@@ -163,3 +164,6 @@ def mount_plugins(plugins: tuple[Plugin, ...], components: RunComponents, lifeti
     lifetime.callback(services.clear)
     for plugin in plugins:
         PluginContext(plugin, services, components, lifetime)._setup()
+
+
+keep_wire_names("plugins", Plugin, RunComponents)

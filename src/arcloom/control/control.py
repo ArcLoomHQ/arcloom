@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Callable, Optional
 
 # Existing connectors import these names from arcloom.control.
+from .. import keep_wire_names
 from .budget import TreeBudget, TreeLimits
 from .signals import RunStopped, activate, current_control
 from ..observability.timing import measure_attempt, record_transport
@@ -218,3 +219,6 @@ class Delegation:
 
     def __call__(self, arguments, invocation):
         raise RuntimeError("Delegation requires an active Run")
+
+
+keep_wire_names("control", ToolAccess, CallPolicy, StreamOutput, Delegation)

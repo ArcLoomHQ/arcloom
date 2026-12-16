@@ -40,6 +40,20 @@ class LayoutCompatibilityTests(unittest.TestCase):
         stage = Stage("review", {"notes": ["ok"]})
         self.assertEqual(pickle.loads(pickle.dumps(stage)), stage)
 
+    def test_optional_record_tags_match_previous_codec_keys(self):
+        from typing import get_type_hints
+        from arcloom import DriverCapabilities
+        from arcloom.billing import Limit, Rate
+        from arcloom.observability import TraceEvent
+
+        for cls, module in [(ToolAccess, "control"), (TreeLimits, "budget"),
+                            (DriverCapabilities, "drivers"), (Limit, "quota"),
+                            (Rate, "quota"), (TraceEvent, "trace")]:
+            with self.subTest(cls=cls):
+                self.assertEqual(cls.__module__, f"arcloom.{module}")
+                self.assertTrue(get_type_hints(cls))
+                self.assertIs(pickle.loads(pickle.dumps(cls)), cls)
+
     def test_default_and_explicit_loop_fingerprints(self):
         self.assertEqual(
             Profile("demo", object()).build().fingerprint,
