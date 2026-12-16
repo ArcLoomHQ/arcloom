@@ -59,6 +59,14 @@ forbidden = {"arcloom.control", "arcloom.execution", "arcloom.runtime", "arcloom
 assert not forbidden.intersection(sys.modules), forbidden.intersection(sys.modules)
 """)
 
+    def test_hooks_need_only_the_value_contracts(self):
+        self.check_fresh("""
+import sys
+from arcloom.hooks import extend, prepare_tool
+modules = {name for name in sys.modules if name.startswith("arcloom.")}
+assert modules <= {"arcloom.hooks", "arcloom.contracts"}, modules
+""")
+
     def test_parts_can_be_imported_without_loading_the_host(self):
         self.check_fresh("""
 import sys

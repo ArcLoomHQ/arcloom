@@ -7,6 +7,7 @@ from time import perf_counter
 from .admission import reserve
 from .contracts import Failure, Observation, Tool, ToolCall, ToolFailure, ToolInvocation
 from .control import Delegation, RunStopped
+from .hooks import prepare_tool as prepare_tool
 from .timing import elapsed_ms
 
 
@@ -21,18 +22,6 @@ def valid_arguments(tool: Tool, call: ToolCall) -> bool:
         elif type(call.arguments[name]) is not argument.type:
             return False
     return True
-
-
-def prepare_tool(extensions, call, step, emit):
-    """Keep the last rewritten name if a subsequent extension refuses the call."""
-    for extension in extensions:
-        if extension.before_tool is not None:
-            outcome = extension.before_tool(call)
-            if isinstance(outcome, Failure):
-                return call, outcome
-            call = outcome
-            emit("extension_applied", step=step, point="before_tool", name=extension.name)
-    return call, None
 
 
 def bind_tool(tool, delegate):

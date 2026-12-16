@@ -16,14 +16,14 @@ from .contracts import (
 from .control import RunControl, RunStopped
 from .delivery import Delivery
 from .dispatch import Frame, Scheduler, ToolSelections, parallel
+from .hooks import extend, prepare_tool
 from .host import StrategyFactory
 from .model_calls import build_plan, check_plan, model_action, request_model, route
 from .plugins import RunComponents
-from .shared.extensions import extend
 from .snapshots import Receipts, snapshot
 from .strategies import ExecutionStrategy, Stage
 from .timing import elapsed_ms
-from .tool_calls import bind_tool, execute_tool, prepare_tool, validated_call
+from .tool_calls import bind_tool, execute_tool, validated_call
 from .trace import AttemptLog, RunTrace, stop_fields
 
 if TYPE_CHECKING:

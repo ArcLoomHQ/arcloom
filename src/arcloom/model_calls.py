@@ -5,8 +5,8 @@ from time import perf_counter
 
 from .admission import reserve
 from .contracts import ContextOverflow, ContextPlan, ModelFailure, Reply, ToolBatch, ToolCall
+from .hooks import extend
 from .signals import RunStopped
-from .shared.extensions import extend
 from .timing import elapsed_ms, measure_attempt
 
 
