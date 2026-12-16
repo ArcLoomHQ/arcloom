@@ -6,9 +6,9 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Callable, Union
 
-from .contracts import FinishCheck, Tool
+from ..contracts import FinishCheck, Tool
 from .discovery import load_entry_point
-from .services import Extension
+from ..services import Extension
 
 PLUGIN_API_VERSION = 1
 PLUGIN_GROUP = "arcloom.plugins"

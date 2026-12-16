@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Protocol, Union, cast
 
-from .contracts import Reply
-from .discovery import load_entry_point
+from .. import keep_wire_name
+from ..contracts import Reply
+from ..extensions.discovery import load_entry_point
 
 if TYPE_CHECKING:
-    from .runtime import Run
+    from ..runtime import Run
 
 
 @dataclass(frozen=True)
@@ -48,3 +49,7 @@ def resolve_strategy(choice: StrategySelection) -> ExecutionStrategy:
     if isinstance(strategy, type) or not callable(getattr(strategy, "step", None)):
         raise ValueError("Expected a strategy instance with step(session, stage).")
     return cast(ExecutionStrategy, strategy)
+
+
+# Keep durable checkpoint type tags stable across the package move.
+keep_wire_name(Stage, "strategies")

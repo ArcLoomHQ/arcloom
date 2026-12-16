@@ -10,14 +10,15 @@ import json
 import re
 from typing import Callable, Iterable, Optional, TYPE_CHECKING, Union
 
-from .contracts import Reply, Task
-from .control.control import RunStopped
-from .discovery import load_entry_point
+from .. import keep_wire_name
+from ..contracts import Reply, Task
+from ..control.control import RunStopped
+from ..extensions.discovery import load_entry_point
 from .ports import DRIVER_API_VERSION, Call, Driver, Finish, Value, View, Wait
 from .strategies import Stage
 
 if TYPE_CHECKING:
-    from .runtime import Run
+    from ..runtime import Run
 
 
 DRIVER_GROUP = "arcloom.drivers"
@@ -223,3 +224,7 @@ class Managed:
         return Stage(intent.then, dict(binding=self.name, used=list(used), waiting=intent.signal,
                                        origin=run.run_id, value=previous._asdict() if previous else None),
                      wait_for=intent.signal)
+
+
+# Keep the host fingerprint stable across the package move.
+keep_wire_name(Managed, "managed")

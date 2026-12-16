@@ -23,6 +23,16 @@ class LayoutCompatibilityTests(unittest.TestCase):
             record_transport("a" * 32, connect_ms=1)
         self.assertEqual(phases["connect_ms"], 1)
 
+    def test_driver_and_plugin_contracts_have_one_identity(self):
+        from arcloom import DriverCapabilities, Plugin
+        from arcloom.drivers import DriverCapabilities as Capabilities, Stage as DriverStage
+        from arcloom.extensions import Plugin as ExtensionPlugin
+        from arcloom.plugins import Plugin as LegacyPlugin
+        self.assertIs(DriverCapabilities, Capabilities)
+        self.assertIs(Stage, DriverStage)
+        self.assertIs(ExtensionPlugin, LegacyPlugin)
+        self.assertIs(Plugin, LegacyPlugin)
+
     def test_legacy_checkpoint_tags_resolve_to_the_public_types(self):
         self.assertEqual(Stage.__module__, "arcloom.strategies")
         self.assertEqual(ToolLoop.__module__, "arcloom.loops")

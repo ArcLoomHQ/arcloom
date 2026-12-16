@@ -6,10 +6,10 @@ from dataclasses import dataclass, fields, replace
 from typing import Callable, Optional, TYPE_CHECKING, Union
 
 from .contracts import ContextBuilder, ContextPolicy, FullContext
-from .drivers import DriverCapabilities, capabilities_of
-from .loops import default_loop
+from .drivers.capabilities import DriverCapabilities, capabilities_of
+from .drivers.loops import default_loop
 from .services import LocalExecutor, MemoryStore, StateStoreFactory, ToolExecutor
-from .strategies import ExecutionStrategy, StrategySelection, resolve_strategy
+from .drivers.strategies import ExecutionStrategy, StrategySelection, resolve_strategy
 
 if TYPE_CHECKING:
     from .profiles import Profile

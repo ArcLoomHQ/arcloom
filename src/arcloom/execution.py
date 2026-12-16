@@ -16,12 +16,12 @@ from .contracts import (
 from .control.control import RunControl, RunStopped
 from .delivery import Delivery
 from .dispatch import Frame, Scheduler, ToolSelections, parallel
-from .hooks import extend, prepare_tool
+from .extensions.hooks import extend, prepare_tool
 from .host import StrategyFactory
 from .model_calls import build_plan, check_plan, model_action, request_model, route
-from .plugins import RunComponents
+from .extensions.plugins import RunComponents
 from .snapshots import Receipts, snapshot
-from .strategies import ExecutionStrategy, Stage
+from .drivers.strategies import ExecutionStrategy, Stage
 from .observability.timing import elapsed_ms
 from .tool_calls import bind_tool, execute_tool, validated_call
 from .observability.trace import AttemptLog, RunTrace, stop_fields

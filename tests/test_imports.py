@@ -29,7 +29,9 @@ assert modules == ['arcloom.contracts'], modules
         self.check_fresh("""
 import sys
 from arcloom.ports import Call, Driver, Finish, Value, View, Wait
-assert sorted(n for n in sys.modules if n.startswith('arcloom.')) == ['arcloom.ports']
+modules = {n for n in sys.modules if n.startswith("arcloom.")}
+assert modules == {"arcloom.drivers", "arcloom.drivers.ports", "arcloom.ports"}, modules
+assert sys.modules["arcloom.ports"] is sys.modules["arcloom.drivers.ports"]
 driver = Driver('direct', '1', (), (), lambda view: Finish(view.request))
 assert driver.advance(View('demo', 'start')).answer == 'demo'
 """)
@@ -76,7 +78,8 @@ assert not forbidden.intersection(sys.modules), forbidden.intersection(sys.modul
 import sys
 from arcloom.hooks import extend, prepare_tool
 modules = {name for name in sys.modules if name.startswith("arcloom.")}
-assert modules <= {"arcloom.hooks", "arcloom.contracts"}, modules
+assert modules == {"arcloom.extensions", "arcloom.extensions.hooks", "arcloom.hooks",
+                   "arcloom.contracts"}, modules
 """)
 
     def test_parts_can_be_imported_without_loading_the_host(self):
@@ -128,14 +131,26 @@ unused = {"concurrent.futures.thread", "arcloom.catalog", "arcloom.quota",
 assert not unused.intersection(sys.modules), unused.intersection(sys.modules)
 """)
 
+    def test_stage_metadata_before_any_legacy_imports(self):
+        self.check_fresh("""
+import inspect, pickle, typing
+from arcloom.drivers.strategies import Stage
+assert typing.get_type_hints(Stage)["name"] is str
+assert inspect.getmodule(Stage).Stage is Stage
+assert pickle.loads(pickle.dumps(Stage("start"))) == Stage("start")
+from arcloom.strategies import Stage as legacy
+assert legacy is Stage
+""")
+
     def test_public_imports_are_still_the_original_objects(self):
         self.check_fresh("""
 import arcloom
 from arcloom import *
+from importlib import import_module
 for name in arcloom.__all__:
     obj = globals()[name]
     assert obj is getattr(arcloom, name)
-    assert obj is getattr(getattr(arcloom, obj.__module__.split('.')[-1]), name)
+    assert obj is getattr(import_module(obj.__module__), name)
 assert Stage.__module__ == 'arcloom.strategies'
 assert Checkpoint.__module__ == 'arcloom.contracts'
 assert type(Profile('p', object()).build().loop).__module__ == 'arcloom.loops'

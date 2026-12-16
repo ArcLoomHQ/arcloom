@@ -13,14 +13,14 @@ from .contracts import (
     RunResult, Task, Tool,
 )
 from .control.control import activate, RunControl, RunStopped, ToolAccess, TreeLimits
-from .drivers import capabilities_of
+from .drivers.capabilities import capabilities_of
 from .execution import Run, ToolRecovery
 from .host import HostStrategy, StrategyFactory, resolve_driver, resolve_services
-from .loops import AgentLoop, driver_stamp
-from .plugins import PluginSelection, resolve_plugins
+from .drivers.loops import AgentLoop, driver_stamp
+from .extensions.plugins import PluginSelection, resolve_plugins
 from .services import Extension, StateStoreFactory, ToolExecutor
 from .snapshots import snapshot
-from .strategies import Stage
+from .drivers.strategies import Stage
 from .observability.timing import elapsed_ms
 from .tool_calls import valid_arguments as valid_arguments
 from .observability.trace import TraceEvent

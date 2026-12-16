@@ -7,7 +7,7 @@ from time import perf_counter
 from .billing.admission import reserve
 from .contracts import Failure, Observation, Tool, ToolCall, ToolFailure, ToolInvocation
 from .control.control import Delegation, RunStopped
-from .hooks import prepare_tool as prepare_tool
+from .extensions.hooks import prepare_tool as prepare_tool
 from .observability.timing import elapsed_ms
 
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Literal, Mapping, Optional, Protocol, Union
 
 if TYPE_CHECKING:
-    from .strategies import Stage
+    from .drivers.strategies import Stage
 
 
 @dataclass(frozen=True)

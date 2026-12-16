@@ -3,9 +3,9 @@
 from dataclasses import dataclass, replace
 
 from .contracts import Reply, State, Task
-from .drivers import DriverCapabilities, capabilities_of
+from .drivers.capabilities import DriverCapabilities, capabilities_of
 from .control.signals import RunStopped
-from .strategies import Stage
+from .drivers.strategies import Stage
 
 
 @dataclass(frozen=True)

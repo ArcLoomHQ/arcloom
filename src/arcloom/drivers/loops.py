@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol, Union
 
-from .contracts import Reply, ToolCall, ToolBatch
-from .drivers import DriverCapabilities
+from .. import keep_wire_name
+from ..contracts import Reply, ToolCall, ToolBatch
+from .capabilities import DriverCapabilities
 from .strategies import Stage
 
 if TYPE_CHECKING:
-    from .runtime import Run
+    from ..runtime import Run
 
 
 class AgentLoop(Protocol):
@@ -65,3 +66,7 @@ def driver_stamp(tag, features: DriverCapabilities):
     if features == _ORIGINAL_CONTRACTS.get(tuple(tag), DriverCapabilities()):
         return None
     return ["driver@1", features.tool_batches, features.step_checkpoints]
+
+
+# Keep the host fingerprint stable across the package move.
+keep_wire_name(ToolLoop, "loops")

@@ -1,6 +1,6 @@
 """Run extension handlers in order. A before-tool refusal ends rewriting."""
 
-from .contracts import Failure
+from ..contracts import Failure
 
 
 def handlers(extensions, point):

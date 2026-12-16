@@ -9,11 +9,11 @@ if TYPE_CHECKING:
     from .contracts import Checkpoint
     from .control import Delegation, RunControl, ToolAccess, TreeLimits, current_control
     from .drivers import DriverCapabilities
-    from .managed import Managed
-    from .plugins import Plugin, PluginContext
+    from .drivers.managed import Managed
+    from .extensions.plugins import Plugin, PluginContext
     from .profiles import Profile
     from .runtime import Harness, Run
-    from .strategies import ExecutionStrategy, Stage
+    from .drivers.strategies import ExecutionStrategy, Stage
 
 __all__ = [
     "current_control", "Delegation", "RunControl", "ToolAccess", "TreeLimits", "Checkpoint",
@@ -29,30 +29,47 @@ _EXPORTS = {
     "TreeLimits": "control",
     "Checkpoint": "contracts",
     "DriverCapabilities": "drivers",
-    "ExecutionStrategy": "strategies",
+    "ExecutionStrategy": "drivers.strategies",
     "Harness": "runtime",
-    "Managed": "managed",
-    "Plugin": "plugins",
-    "PluginContext": "plugins",
+    "Managed": "drivers.managed",
+    "Plugin": "extensions.plugins",
+    "PluginContext": "extensions.plugins",
     "Profile": "profiles",
     "Run": "runtime",
-    "Stage": "strategies",
+    "Stage": "drivers.strategies",
 }
 
 # Exact pre-0.1.19 paths, for applications and stored Python type names.
 LEGACY_MODULES = {
+    "ports": "drivers.ports",
+    "managed": "drivers.managed",
+    "strategies": "drivers.strategies",
+    "loops": "drivers.loops",
     "signals": "control.signals",
     "budget": "control.budget",
     "admission": "billing.admission",
     "quota": "billing.quota",
+    "plugins": "extensions.plugins",
+    "hooks": "extensions.hooks",
+    "discovery": "extensions.discovery",
+    "catalog": "extensions.catalog",
     "trace": "observability.trace",
     "timing": "observability.timing",
 }
 MODULES = {
     "runtime", "profiles", "contracts", "services", "host", "drivers", "control", "execution",
     "catalog", "discovery", "loops", "ports", "quota", "trace",
-    "billing", "observability",
+    "billing", "observability", "extensions",
 } | set(LEGACY_MODULES)
+
+
+def keep_wire_name(cls, previous):
+    """Let codecs, annotations and pickles resolve a historical type on first use."""
+    if LEGACY_MODULES[previous] != cls.__module__.removeprefix(__name__ + "."):
+        raise ValueError("The public type must be bound to its own implementation")
+    alias = f"{__name__}.{previous}"
+    sys.modules.setdefault(alias, sys.modules[cls.__module__])
+    cls.__module__ = alias
 
 
 def resolve_export(namespace, exports, name):
