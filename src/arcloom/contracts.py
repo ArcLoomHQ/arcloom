@@ -75,7 +75,7 @@ class ToolInvocation:
 
     def check(self):
         """Long-running tools can check the active deadline between safe chunks."""
-        from .control import current_control
+        from .signals import current_control
         signal = current_control()
         if signal is not None:
             signal.check()

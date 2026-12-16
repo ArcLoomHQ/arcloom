@@ -34,6 +34,21 @@ driver = Driver('direct', '1', (), (), lambda view: Finish(view.request))
 assert driver.advance(View('demo', 'start')).answer == 'demo'
 """)
 
+    def test_billing_protocol_does_not_load_control_or_the_ledger(self):
+        self.check_fresh("""
+import sys
+from arcloom.admission import reserve
+with reserve("model", "demo") as ticket:
+    ticket.dispatch()
+    ticket.usage(2, 3)
+assert ticket.sent and ticket.tokens == 5
+forbidden = {"arcloom.control", "arcloom.quota", "arcloom.runtime", "arcloom.execution"}
+assert not forbidden.intersection(sys.modules), forbidden.intersection(sys.modules)
+from arcloom.quota import reserve as connector_reserve
+assert connector_reserve is reserve
+assert "arcloom.control" not in sys.modules
+""")
+
     def test_parts_can_be_imported_without_loading_the_host(self):
         self.check_fresh("""
 import sys

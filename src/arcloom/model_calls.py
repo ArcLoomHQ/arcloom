@@ -3,9 +3,9 @@
 from dataclasses import replace
 from time import perf_counter
 
+from .admission import reserve
 from .contracts import ContextOverflow, ContextPlan, ModelFailure, Reply, ToolBatch, ToolCall
 from .signals import RunStopped
-from .shared.admission import reserve
 from .shared.attempts import elapsed_ms, measure_attempt
 from .shared.extensions import extend
 

@@ -4,9 +4,9 @@ from copy import deepcopy
 from dataclasses import replace
 from time import perf_counter
 
+from .admission import reserve
 from .contracts import Failure, Observation, Tool, ToolCall, ToolFailure, ToolInvocation
 from .control import Delegation, RunStopped
-from .shared.admission import reserve
 from .shared.attempts import elapsed_ms
 
 

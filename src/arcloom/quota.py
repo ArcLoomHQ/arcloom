@@ -7,8 +7,8 @@ from threading import RLock
 from time import monotonic
 from typing import Optional
 
-from .shared.admission import is_amount, Ticket, reserve as reserve
-from .control import RunStopped
+from .admission import Ticket, is_amount, reserve as reserve
+from .signals import RunStopped
 
 
 @dataclass(frozen=True)
