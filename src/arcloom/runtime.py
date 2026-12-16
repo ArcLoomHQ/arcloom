@@ -26,6 +26,7 @@ from .drivers import capabilities_of
 from .host import resolve_driver, resolve_services
 from .loops import AgentLoop, driver_stamp
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
+from .snapshots import Receipts, snapshot
 from .services import Extension, StateStoreFactory, ToolExecutor
 from .strategies import ExecutionStrategy, Stage, StrategySelection
 from .trace import TraceEvent
@@ -168,7 +169,8 @@ class Harness:
         if resume is not None:
             if resume.format_version != 2 or not resume.identity or resume.identity != self._identity():
                 raise ValueError("Incompatible checkpoint identity or format")
-            if control.authorize is not None and not control.authorize("resume", resume):
+            resume = snapshot(resume)
+            if control.authorize is not None and not control.authorize("resume", snapshot(resume)):
                 raise PermissionError("Resume authorization denied")
             active_name = driver.name if driver is not None else self.loop.name
             if driver is None and resume.stage != Stage("start"):
@@ -260,7 +262,7 @@ class Run:
         self._recover_tool = recover_tool
         self._waiting: Optional[Checkpoint] = None
         self.selections = ToolSelections(self.control.select_tools, resume)
-        self._effects = list(deepcopy(resume.effects)) if resume else []
+        self.receipts = Receipts(resume.effects if resume else ())
         self._parent = _parent
         self._root = _parent._root if _parent else self
         self._parallel = _parallel or bool(_parent and _parent._parallel)
@@ -289,9 +291,9 @@ class Run:
 
     def _point(self, driver: str, stage: Stage) -> Checkpoint:
         return Checkpoint(
-            self.run_id, self._harness.profile, driver, self.state, stage,
+            self.run_id, self._harness.profile, driver, snapshot(self.state), snapshot(stage),
             self._harness.limits, self._steps, self._tool_calls, self._tool_actions, self._strategy_steps,
-            identity=self._harness._identity(), effects=tuple(deepcopy(self._effects)), tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown,
+            identity=self._harness._identity(), effects=self.receipts.export(), tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown,
             scope_key=self._harness.scope_key, tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
             tool_selections=self.selections.snapshot(),
         )
@@ -323,6 +325,9 @@ class Run:
                 point = self._point(strategy.name, stage)
                 if self._on_checkpoint is not None:
                     self._on_checkpoint(point)
+                    # A callback can request a pause. Rebuild only a second recipient's copy.
+                    if stage.wait_for is not None or self.control.pausing:
+                        point = self._point(strategy.name, stage)
                 if stage.wait_for is not None:
                     self._waiting = point
                     self.emit("run_waiting", stage=stage.name, wait_for=stage.wait_for)
@@ -424,7 +429,7 @@ class Run:
             "run_finished", cleanup_ms=getattr(self, "_cleanup_ms", None), status=status, stop_reason=self.control.reason or (status if source else None),
             stop_source=source,
             stop_requested_at=self.control.requested_at, boundary=self._boundary,
-            tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown, effects=list(self._effects),
+            tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown, effects=list(self.receipts.export()),
             steps=self._steps, tool_calls=self._tool_calls,
             strategy_steps=self._strategy_steps, elapsed_ms=elapsed_ms(self._started),
             tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
@@ -437,7 +442,7 @@ class Run:
         return RunResult(
             self.run_id, status, self.state, self._steps, self._tool_calls, answer,
             strategy_steps=self._strategy_steps, checkpoint=self._waiting,
-            effects=tuple(self._effects), stop_reason=self.control.reason,
+            effects=self.receipts.export(), stop_reason=self.control.reason,
             tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown,
             tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
         )
@@ -586,8 +591,7 @@ class Run:
         child = profile.build(self._harness.trace).run(
             task, control=self.control, _parent=self, resume=resume, event=event, _parallel=_parallel,
         )
-        with self._tree.lock:
-            self._effects.extend(child.effects)
+        self.receipts.merge(child.effects)
         self.emit("child_finished", child_run_id=child.run_id, status=child.status,
                   steps=child.steps, tool_calls=child.tool_calls)
         return child
@@ -672,10 +676,7 @@ class Run:
                     self._tool_calls += 1
                     if self._root._on_checkpoint is not None:
                         self.emit("tool_dispatched", tool=call.name, step=step, attempt=attempt)
-                    receipt = None
-                    if operation:
-                        receipt = {"tool": call.name, "operation": operation, "status": "unknown"}
-                        self._effects.append(receipt)
+                    receipt = self.receipts.begin(call.name, operation)
                     try:
                         result = _adapters.invoke_tool(harness.executor, tool, call.arguments, invocation)
                     except ToolFailure as error:
@@ -693,8 +694,7 @@ class Run:
                                   code=type(error).__name__)
                         raise
                     else:
-                        if receipt:
-                            receipt["status"] = "acknowledged"
+                        self.receipts.acknowledge(receipt)
                         self.emit(
                             "tool_completed", step=step, tool=call.name, attempt=attempt,
                             fields=sorted(result), elapsed_ms=elapsed_ms(started),
