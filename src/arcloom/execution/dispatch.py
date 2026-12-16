@@ -2,10 +2,10 @@
 
 from dataclasses import dataclass, replace
 
-from .contracts import Reply, State, Task
-from .drivers.capabilities import DriverCapabilities, capabilities_of
-from .control.signals import RunStopped
-from .drivers.strategies import Stage
+from ..contracts import Reply, State, Task
+from ..drivers.capabilities import DriverCapabilities, capabilities_of
+from ..control.signals import RunStopped
+from ..drivers.strategies import Stage
 
 
 @dataclass(frozen=True)

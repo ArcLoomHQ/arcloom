@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from .contracts import Reply
+from ..contracts import Reply
 
 
 class Delivery:

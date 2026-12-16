@@ -54,7 +54,7 @@ class BudgetTests(unittest.TestCase):
                 self.assertTrue(pool.submit(available).result(timeout=3))
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            with patch("arcloom.execution.TreeBudget", return_value=ledger):
+            with patch("arcloom.execution.run.TreeBudget", return_value=ledger):
                 Profile("app", Model()).build(trace).run(TASK)
 
     def test_usage_projections_agree_across_resume(self):

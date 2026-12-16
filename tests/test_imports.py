@@ -69,7 +69,7 @@ import sys
 from arcloom.trace import AttemptLog
 from arcloom.timing import elapsed_ms, measure_attempt
 forbidden = {"arcloom.control", "arcloom.execution", "arcloom.runtime", "arcloom.model_calls",
-             "arcloom.tool_calls", "arcloom.quota", "arcloom.admission"}
+             "arcloom.tool_calls", "arcloom.quota", "arcloom.admission", "arcloom.calls", "arcloom.billing"}
 assert not forbidden.intersection(sys.modules), forbidden.intersection(sys.modules)
 """)
 
@@ -90,7 +90,8 @@ from arcloom.delivery import Delivery
 from arcloom.dispatch import Scheduler
 from arcloom.model_calls import request_model
 from arcloom.tool_calls import execute_tool
-assert "arcloom.execution" not in sys.modules
+assert "arcloom.execution.run" not in sys.modules
+assert "arcloom.runtime" not in sys.modules
 from arcloom.execution import Run
 assert "arcloom.runtime" not in sys.modules
 assert "arcloom.profiles" not in sys.modules
@@ -127,6 +128,7 @@ class Direct:
 bound = Defaults().bind(Profile("demo", strategy=Direct()))
 assert bound.build().run(Task("test", "ok")).answer == "ok"
 unused = {"concurrent.futures.thread", "arcloom.catalog", "arcloom.quota",
+          "arcloom.extensions.catalog", "arcloom.billing.quota",
           "arcloom_router", "arcloom_chat_completions", "arcloom_context"}
 assert not unused.intersection(sys.modules), unused.intersection(sys.modules)
 """)
@@ -140,6 +142,37 @@ assert inspect.getmodule(Stage).Stage is Stage
 assert pickle.loads(pickle.dumps(Stage("start"))) == Stage("start")
 from arcloom.strategies import Stage as legacy
 assert legacy is Stage
+""")
+
+    def test_all_previous_modules_resolve_to_the_canonical_object(self):
+        for reverse in (False, True):
+            self.check_fresh(f"""
+import arcloom, importlib, sys
+before = len(sys.meta_path)
+importlib.reload(arcloom)
+assert len(sys.meta_path) == before
+for old, new in arcloom.LEGACY_MODULES.items():
+    names = ['arcloom.' + old, 'arcloom.' + new]
+    first, second = map(importlib.import_module, reversed(names) if {reverse} else names)
+    assert first is second is getattr(arcloom, old), names
+    assert first.__spec__.name == names[1]
+assert arcloom.legacy_imports.find_spec("example.loops", []) is None
+assert arcloom.legacy_imports.find_spec("arcloom.unknown", arcloom.__path__) is None
+""")
+
+    def test_package_exports_do_not_import_sibling_packages_on_startup(self):
+        self.check_fresh("""
+from importlib import import_module
+from sys import modules
+names = ("execution", "drivers", "calls", "control", "billing", "extensions", "observability")
+packages = [import_module("arcloom." + name) for name in names]
+assert {name for name in modules if name.startswith("arcloom.")} == {p.__name__ for p in packages}
+for package in packages:
+    assert package.__all__
+    for name in package.__all__:
+        obj = getattr(package, name)
+        target = import_module("arcloom." + package.EXPORTS[name])
+        assert obj is getattr(target, name), (package, name)
 """)
 
     def test_public_imports_are_still_the_original_objects(self):

@@ -41,10 +41,15 @@ _EXPORTS = {
 
 # Exact pre-0.1.19 paths, for applications and stored Python type names.
 LEGACY_MODULES = {
+    "dispatch": "execution.dispatch",
+    "delivery": "execution.delivery",
+    "snapshots": "execution.snapshots",
     "ports": "drivers.ports",
     "managed": "drivers.managed",
     "strategies": "drivers.strategies",
     "loops": "drivers.loops",
+    "model_calls": "calls.model_calls",
+    "tool_calls": "calls.tool_calls",
     "signals": "control.signals",
     "budget": "control.budget",
     "admission": "billing.admission",
@@ -59,7 +64,7 @@ LEGACY_MODULES = {
 MODULES = {
     "runtime", "profiles", "contracts", "services", "host", "drivers", "control", "execution",
     "catalog", "discovery", "loops", "ports", "quota", "trace",
-    "billing", "observability", "extensions",
+    "billing", "observability", "extensions", "calls",
 } | set(LEGACY_MODULES)
 
 
