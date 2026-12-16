@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.16](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.17](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -309,10 +309,26 @@ print([host.run(Task(key, "count")).answer for key in ("a", "b")])
 
 两次都从 1 开始，输出 `['1', '1']`。改成 `strategy=Counter()` 将共享同一个实例，输出 `['1', '2']`。
 
-- **执行与预算。** [`Run`](src/arcloom/runtime.py)协调策略与交付。每个根任务独占一个控制对象直到清理结束，重叠使用会在装配前抛出 `ValueError`。委派共享根信号和树预算。[局部计数](src/arcloom/budget.py)、[整树用量](src/arcloom/control.py)与计费窗口各自维护。[Trace 接收方](src/arcloom/trace.py)同步执行，使用独立于预算的锁。慢回调仍会延迟事件交付。
+- **执行与预算。** [`Run`](src/arcloom/execution.py)协调策略与交付。每个根任务独占一个控制对象直到清理结束，重叠使用会在装配前抛出 `ValueError`。委派共享根信号和树预算。[局部计数](src/arcloom/budget.py)、[整树用量](src/arcloom/budget.py)与计费窗口各自维护。[Trace 接收方](src/arcloom/trace.py)同步执行，使用独立于预算的锁。慢回调仍会延迟事件交付。
 - **工具选择。** [子策略按路径保存选择](src/arcloom/dispatch.py)，相同子步骤沿用相同 `slot`。模型请求后的工具选择与最终授权分别核对。无模型的直接调用仍须配置 `ToolAccess` 和适用的 `authorize`。实际模型请求与工具重试见 [model_calls.py](src/arcloom/model_calls.py) 和 [tool_calls.py](src/arcloom/tool_calls.py)。
 - **恢复。** 配套使用 `arcloom-durable 0.1.6`。未配置选择器的版本 2 检查点保留旧编码。带 `tool_selections` 的检查点要求新内核和当前选择器，空集合仍表示没有工具。已发生模型调用但缺少原选择记录的旧任务，若启用选择器会被拒绝。需在原环境收尾，或由宿主确认副作用后重新发起。不能删除限制字段降级。检查点中的自定义数据必须支持独立复制，持久化时还需支持相应编解码器。
 - **插件。** 在 `setup` 内取得已声明服务，登记清理。原先延迟调用 `require` 的插件仍可在本次运行和清理期间使用它。全部清理完成后，再查询会抛出 `RuntimeError`。已发放句柄的关闭由提供方负责。
+
+### 从 0.1.16 升级 · 按职责查找文件
+
+应用仍可使用 `from arcloom import Harness, Run, RunControl, TreeLimits` 和 `Profile.build().run(Task)`。旧的 `arcloom.runtime.Run`、`arcloom.runtime.valid_arguments`、`arcloom.control.TreeLimits` 与 `arcloom.control.record_transport` 继续指向相同实现。宿主事件标记仍为 `arcloom@12`。重建依赖锁前保留旧环境。
+
+| 想改变的行为 | 从哪里读起 |
+| --- | --- |
+| 选择组件、验证恢复条件、清理根任务 | [runtime.py](src/arcloom/runtime.py) 中的 `Harness` |
+| 让一次执行调用模型或工具 | [execution.py](src/arcloom/execution.py) 中的 `Run`，再沿 [model_calls.py](src/arcloom/model_calls.py) 或 [tool_calls.py](src/arcloom/tool_calls.py) 查看调用顺序 |
+| 控制嵌套步骤、等待与暂停 | [dispatch.py](src/arcloom/dispatch.py) 中的 `Frame`、`ToolSelections` 和 `Scheduler` |
+| 复用一次交付检查结果 | [delivery.py](src/arcloom/delivery.py) 中的 `Delivery` |
+| 区分取消、计数和传输计时 | [control.py](src/arcloom/control.py)、[budget.py](src/arcloom/budget.py) 和 [shared/attempts.py](src/arcloom/shared/attempts.py) |
+
+每个文件围绕一种需要一起修改的行为组织。新增供应商时，优先在适配器中实现。修改底层机制时，用[导入测试](tests/test_imports.py)确认单独导入它不会加载宿主。
+
+若扩展按 `__module__` 存储类型名称，`Run` 的定义位置已移至 `arcloom.execution`，`TreeLimits` 移至 `arcloom.budget`，`RunStopped` 移至 `arcloom.signals`。自定义类型标签要单独核对。内置 `Checkpoint` 与 `Stage` 的声明路径未变。原有私有文件 `_adapters.py` 已拆入表中的模块，第三方请使用公开入口。
 
 ## 测试与验证
 
