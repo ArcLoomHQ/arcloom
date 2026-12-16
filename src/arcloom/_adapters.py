@@ -1,9 +1,8 @@
 """Trusted adapters for existing provider contracts. No Run or harness imports."""
 
-from copy import deepcopy
 from dataclasses import replace
 
-from .contracts import ContextPlan, Failure, ModelFailure, ToolFailure
+from .contracts import ContextPlan, Failure, ModelFailure
 from .control import Delegation, RunStopped
 
 
@@ -33,14 +32,6 @@ def route(source, task, attempt, on_fallback):
                 record(model, None)
             return action
     raise AssertionError("No model decision")
-
-
-def invoke_model(model, context, forward):
-    """Select the provider's transport only after runtime admission."""
-    streaming = getattr(model, "decide_stream", None)
-    if streaming is not None and getattr(model, "stream", False) is True:
-        return streaming(context, forward)
-    return model.decide(context)
 
 
 def extend(extensions, point, value, step, emit):
@@ -97,14 +88,6 @@ def bind_tool(tool, delegate):
         return target.project(child)
 
     return replace(tool, execute=dispatch)
-
-
-def invoke_tool(executor, tool, arguments, invocation):
-    """Pass one approved physical attempt to the selected executor."""
-    result = dict(executor.invoke(tool, deepcopy(dict(arguments)), invocation))
-    if tool.validate_output is not None and not tool.validate_output(deepcopy(result)):
-        raise ToolFailure("invalid_tool_result")
-    return result
 
 
 def parallel(entries, run, workers):

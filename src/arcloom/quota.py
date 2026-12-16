@@ -7,7 +7,7 @@ from threading import RLock
 from time import monotonic
 from typing import Optional
 
-from ._admission import _amount, _Ticket, reserve as reserve
+from .shared.admission import is_amount, Ticket, reserve as reserve
 from .control import RunStopped
 
 
@@ -21,7 +21,7 @@ class Limit:
     seconds: Optional[float] = None
 
     def __post_init__(self):
-        if not all(map(_amount, (self.tokens, self.cost, self.parallel))) or not self.parallel:
+        if not all(map(is_amount, (self.tokens, self.cost, self.parallel))) or not self.parallel:
             raise ValueError("Expected nonnegative balances and positive concurrency")
         if self.seconds is not None and (type(self.seconds) not in (int, float)
                                          or not math.isfinite(self.seconds) or self.seconds <= 0):
@@ -37,7 +37,7 @@ class Rate:
     fixed: int = 0
 
     def __post_init__(self):
-        if not all(map(_amount, (self.tokens, self.per_token, self.fixed))):
+        if not all(map(is_amount, (self.tokens, self.per_token, self.fixed))):
             raise ValueError("Expected nonnegative integer rates")
 
     def cost(self, tokens):
@@ -101,7 +101,7 @@ class Account:
         if rate is None:
             raise RunStopped("unpriced_service")
         estimate = rate.cost(rate.tokens)
-        ticket = _Ticket()
+        ticket = Ticket()
         with self._ledger._lock:
             if self.deadline is not None and monotonic() >= self.deadline:
                 raise RunStopped("timeout")

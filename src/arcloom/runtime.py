@@ -15,20 +15,22 @@ from . import _adapters
 from .budget import RunBudget
 from .contracts import (
     Action, Checkpoint, ContextBuilder, ContextOverflow, ContextPolicy, Failure, Feedback, FinishCheck,
-    HistoryEntry, Limits, Model, ModelFailure,
+    HistoryEntry, Limits, Model,
     Observation, Reply, RetryPolicy, RunResult, State, Task, Tool, ToolCall, ToolFailure,
-    ToolInvocation, ToolBatch, LinkedObservation,
+    ToolBatch, LinkedObservation,
 )
-from .control import activate, measure_attempt, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
-from ._admission import reserve
+from .control import activate, RunControl, RunStopped, ToolAccess, TreeBudget, TreeLimits
 from .dispatch import Frame, ToolSelections
 from .drivers import capabilities_of
 from .host import HostStrategy, StrategyFactory, resolve_driver, resolve_services
 from .loops import AgentLoop, driver_stamp
+from .model_calls import request_model
 from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plugins
-from .snapshots import Receipts, snapshot
 from .services import Extension, StateStoreFactory, ToolExecutor
+from .shared.attempts import AttemptLog, elapsed_ms
+from .snapshots import Receipts, snapshot
 from .strategies import ExecutionStrategy, Stage
+from .tool_calls import execute_tool
 from .trace import RunTrace, TraceEvent
 
 HARNESS_VERSION = "arcloom@11"
@@ -480,37 +482,14 @@ class Run:
         if not self.control.policy.permits("model", model.name):
             raise RunStopped("model_forbidden")
         self.control.check()
-        with reserve("model", model.name) as ticket, measure_attempt() as transport:
-            self.budget.charge_model()
-            if self.trace.usage is not None:
-                self.emit("model_dispatched", model=model.name, step=step)
-            try:
-                ticket.dispatch()
-                def forward(text):
-                    self.control.delta(text, origin={"run_id": self.run_id, "step": step, "model": model.name})
 
-                decision = _adapters.invoke_model(model, context, forward)
-            except ModelFailure as error:
-                self.budget.tree.settle(None, None)
-                self.emit("model_failed", model=model.name, step=step, code=str(error), elapsed_ms=elapsed_ms(started), **transport)
-                self.control.check()
-                raise RunStopped("model_error") from error
-            except BaseException as error:
-                self.budget.tree.settle(None, None)
-                self.emit("model_interrupted", model=model.name, step=step, **transport, code=type(error).__name__,
-                          elapsed_ms=elapsed_ms(started))
-                raise
-            ticket.usage(decision.input_tokens, decision.output_tokens)
-        self.budget.tree.settle(decision.input_tokens, decision.output_tokens)
-        try:
-            self.control.check()
-        except RunStopped as stopped:
-            self.emit("model_interrupted", model=model.name, step=step, **transport, code=str(stopped),
-                      input_tokens=decision.input_tokens, output_tokens=decision.output_tokens,
-                      cached_input_tokens=decision.cached_input_tokens,
-                      elapsed_ms=elapsed_ms(started))
-            raise
-        raw = decision
+        def forward(text):
+            self.control.delta(text, origin={"run_id": self.run_id, "step": step, "model": model.name})
+
+        raw, transport = request_model(
+            model, context, log=AttemptLog(self.run_id, step, self.emit, self.trace.usage is not None),
+            budget=self.budget, check=self.control.check, forward=forward, started=started,
+        )
         try:
             decision = _adapters.extend(self._components.extensions, "after_model", raw, step, self.emit)
             action = decision.action
@@ -614,59 +593,11 @@ class Run:
             self.budget.charge_action()
 
         tool = _adapters.bind_tool(tool, self.delegate)
-        for attempt in range(1, harness.limits.tool_attempts + 1):
-            self.control.check()
-            started = perf_counter()
-            operation = f"{self.run_id}.{self.budget.tool_actions}" if tool.effect in ("write", "idempotent") else None
-            invocation = ToolInvocation(self.run_id, step, attempt, operation)
-            self.budget.tree.check_tool()
-            self.emit("tool_started", step=step, tool=call.name, attempt=attempt, fields=sorted(call.arguments))
-            invoked = False
-            try:
-                # Admission precedes one-use approvals and side effects.
-                with reserve("tool", call.name) as ticket:
-                    self.control.check()
-                    rejection = self.control.policy.rejection(call, attempt)
-                    if rejection is not None:
-                        self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
-                                  code=rejection)
-                        return Observation(call.name, failure=Failure(rejection))
-                    self.budget.tree.charge_tool()
-                    ticket.dispatch()
-                    self.budget.record_tool()
-                    invoked = True
-                    if self.trace.usage is not None:
-                        self.emit("tool_dispatched", tool=call.name, step=step, attempt=attempt)
-                    receipt = self.receipts.begin(call.name, operation)
-                    try:
-                        result = _adapters.invoke_tool(harness.executor, tool, call.arguments, invocation)
-                    except ToolFailure as error:
-                        failure = error.failure
-                        self.emit(
-                            "tool_failed", step=step, tool=call.name, attempt=attempt,
-                            code=failure.code, retryable=failure.retryable, elapsed_ms=elapsed_ms(started),
-                        )
-                        if (attempt == harness.limits.tool_attempts or tool.effect == "write" or
-                                not failure.retryable or not harness.retry_policy.should_retry(failure, attempt)):
-                            return Observation(call.name, failure=failure)
-                        self.emit("tool_retrying", step=step, tool=call.name, attempt=attempt, code=failure.code)
-                    except BaseException as error:
-                        self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=True,
-                                  code=type(error).__name__)
-                        raise
-                    else:
-                        self.receipts.acknowledge(receipt)
-                        self.emit(
-                            "tool_completed", step=step, tool=call.name, attempt=attempt,
-                            fields=sorted(result), elapsed_ms=elapsed_ms(started),
-                        )
-                        return Observation(call.name, result=result)
-            except RunStopped as error:
-                if not invoked:
-                    self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt,
-                              invoked=False, code=str(error))
-                raise
-        raise AssertionError("Positive tool-attempt limit guarantees a result.")
+        return execute_tool(
+            tool, call, log=AttemptLog(self.run_id, step, self.emit, self.trace.usage is not None),
+            executor=harness.executor, budget=self.budget, receipts=self.receipts, check=self.control.check,
+            reject=self.control.policy.rejection, retry=harness.retry_policy.should_retry,
+        )
 
     def _accept_delivery(self, reply: Reply) -> bool:
         """Consume an explicit verdict once, in the same run and dispatch only."""
@@ -723,7 +654,3 @@ def valid_arguments(tool: Tool, call: ToolCall) -> bool:
         elif type(call.arguments[name]) is not argument.type:
             return False
     return True
-
-
-def elapsed_ms(started: float) -> float:
-    return round((perf_counter() - started) * 1000, 3)

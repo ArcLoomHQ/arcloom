@@ -2,14 +2,14 @@
 
 from contextlib import contextmanager
 
-from .control import current_control
+from ..control import current_control
 
 
-def _amount(value):
+def is_amount(value):
     return type(value) is int and value >= 0
 
 
-class _Ticket:
+class Ticket:
     sent = False
     tokens = None
 
@@ -17,7 +17,7 @@ class _Ticket:
         self.sent = True
 
     def usage(self, *counts):
-        if counts and all(map(_amount, counts)):
+        if counts and all(map(is_amount, counts)):
             self.tokens = sum(counts)
 
 
@@ -26,7 +26,7 @@ def reserve(kind, name):
     """Use in a connector around a separately billed operation inside an active run."""
     signal = current_control()
     if signal is None or signal.account is None:
-        yield _Ticket()
+        yield Ticket()
     else:
         signal.check()
         with signal.account.reserve(kind, name) as ticket:
