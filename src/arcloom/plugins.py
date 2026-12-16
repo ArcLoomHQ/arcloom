@@ -64,6 +64,8 @@ class PluginContext:
     def require(self, key: str) -> object:
         if key not in self._plugin.requires:
             raise ValueError(f"{self._plugin.name} did not declare a dependency on {key}")
+        if key not in self._services:
+            raise RuntimeError("The plugin service scope has closed")
         return self._services[key]
 
     def add_tool(self, tool: Tool) -> None:
@@ -97,6 +99,7 @@ class PluginContext:
                 raise ValueError(f"{self._plugin.name} did not provide: {', '.join(sorted(missing))}")
         finally:
             self._installing = False
+            self._components = self._lifetime = None
 
 
 def resolve_plugins(selected: tuple[PluginSelection, ...]) -> tuple[Plugin, ...]:
@@ -145,5 +148,7 @@ def resolve_plugins(selected: tuple[PluginSelection, ...]) -> tuple[Plugin, ...]
 
 def mount_plugins(plugins: tuple[Plugin, ...], components: RunComponents, lifetime: ExitStack) -> None:
     services = {}
+    # Registered first so even partial setup can still use dependencies during cleanup.
+    lifetime.callback(services.clear)
     for plugin in plugins:
         PluginContext(plugin, services, components, lifetime)._setup()

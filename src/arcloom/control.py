@@ -132,6 +132,17 @@ class RunControl:
         self.stopped = Event()
         self.reason = self.source = self.requested_at = None
         self.outcome = None
+        self._owner = None
+
+    def claim_root(self):
+        """Claim this signal before entering setup. A delegated child never claims it."""
+        with self._lock:
+            if self.stopped.is_set():
+                raise ValueError("A completed control cannot be reused")
+            if self._owner is not None:
+                raise ValueError("An active control already belongs to a root run")
+            self._owner = object()
+            return self._owner
 
     def cancel(self, reason="requested", *, source="user"):
         """First request wins. Terminal acknowledgement follows cleanup."""
@@ -177,8 +188,10 @@ class RunControl:
         if self.deadline is not None and monotonic() >= self.deadline:
             raise RunStopped("timeout")
 
-    def acknowledge(self, status):
+    def acknowledge(self, status, *, owner=None):
         with self._lock:
+            if self._owner is not owner or self.stopped.is_set():
+                raise ValueError("Only the active root can acknowledge completion")
             self.outcome = status
             self.stopped.set()
 

@@ -136,8 +136,9 @@ class Harness:
     ) -> RunResult:
         """Use a fresh control per root run. Resume only explicitly compatible snapshots."""
         signal = control if control is not None else RunControl()
-        if signal.stopped.is_set():
-            raise ValueError("A completed control cannot be reused")
+        owner = signal.claim_root() if _parent is None else None
+        if _parent is not None and signal is not _parent.control:
+            raise ValueError("A child must use the parent control")
         status = "component_error"
         try:
             with activate(signal):
@@ -147,7 +148,7 @@ class Harness:
                 return value
         finally:
             if _parent is None:
-                signal.acknowledge(status)
+                signal.acknowledge(status, owner=owner)
 
     def _run(
         self, task: Task, *, resume: Optional[Checkpoint] = None,
