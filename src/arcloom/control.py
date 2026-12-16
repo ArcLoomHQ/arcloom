@@ -1,16 +1,18 @@
-"""Execution policy values. No business logic or external dependencies."""
+"""Run control, access checks and compatible imports for existing adapters."""
 
 from __future__ import annotations
 
 import math
-from contextlib import contextmanager
-from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
-from threading import RLock
-from threading import Event
+from threading import Event, RLock
 from time import monotonic
 from typing import Callable, Optional
+
+# Existing connectors import these names from arcloom.control.
+from .budget import TreeBudget, TreeLimits
+from .shared.attempts import measure_attempt, record_transport
+from .signals import RunStopped, activate, current_control
 
 
 @dataclass(frozen=True)
@@ -36,74 +38,6 @@ class ToolAccess:
 
     def visible(self, specs):
         return tuple(spec for spec in specs if self.permits(spec.name))
-
-
-@dataclass(frozen=True)
-class TreeLimits:
-    """Independent ceilings for model requests and actual tool attempts in a run tree."""
-
-    steps: int = 10
-    tool_calls: int = 10
-    tokens: Optional[int] = None
-    max_depth: int = 1
-
-    def __post_init__(self):
-        if any(type(n) is not int or n <= 0 for n in (self.steps, self.tool_calls, self.max_depth)):
-            raise ValueError("Expected positive integer tree limits")
-        if self.tokens is not None and (type(self.tokens) is not int or self.tokens < 1):
-            raise ValueError("Expected positive integer tree limits")
-
-
-class RunStopped(Exception):
-    """Expected end condition at a runtime boundary."""
-
-
-_active_control = ContextVar("arcloom_control", default=None)
-
-
-@contextmanager
-def activate(signal):
-    token = _active_control.set(signal)
-    try:
-        yield
-    finally:
-        _active_control.reset(token)
-
-
-def current_control():
-    """Control for the active run. Outside a run return None."""
-    return _active_control.get()
-
-
-_transport = ContextVar("arcloom_transport", default=None)
-
-
-@contextmanager
-def measure_attempt():
-    """Collect an adapter's numeric phases for this model attempt only."""
-    data = {}
-    token = _transport.set(data)
-    try:
-        yield data
-    finally:
-        _transport.reset(token)
-
-
-def record_transport(request_id, *, connect_ms=None, first_byte_ms=None, transfer_ms=None):
-    """Record an opaque outgoing request identifier and nonnegative client durations."""
-    data = _transport.get()
-    if data is None:
-        return
-    if not isinstance(request_id, str) or len(request_id) != 32 or any(
-            c not in "0123456789abcdef" for c in request_id):
-        raise ValueError("Expected a generated request identifier")
-    data["request_id"] = request_id
-    for key, value in (("connect_ms", connect_ms), ("first_byte_ms", first_byte_ms),
-                       ("transfer_ms", transfer_ms)):
-        if value is not None:
-            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-                raise ValueError("Invalid phase duration")
-            data[key] = round(value, 3)
 
 
 @dataclass
@@ -284,59 +218,3 @@ class Delegation:
 
     def __call__(self, arguments, invocation):
         raise RuntimeError("Delegation requires an active Run")
-
-
-class TreeBudget:
-    """A synchronous run tree owns a single ledger, including retries and restored work."""
-
-    def __init__(self, limits, resume):
-        self.lock = RLock()
-        self.limits = limits
-        self.tokens = resume.tree_tokens if resume else 0
-        self.unknown = resume.missing_usage if resume else 0
-        self.steps = max(resume.steps, resume.tree_steps) if resume else 0
-        self.tool_calls = max(resume.tool_calls, resume.tree_tool_calls) if resume else 0
-        if limits and (self.steps > limits.steps or self.tool_calls > limits.tool_calls):
-            raise ValueError("Checkpoint exceeds tree budget")
-
-    def check_model(self):
-        with self.lock:
-            if self.limits and self.limits.tokens and (self.tokens >= self.limits.tokens or self.unknown):
-                raise RunStopped("tree_token_limit")
-            if self.limits and self.steps >= self.limits.steps:
-                raise RunStopped("tree_step_limit")
-
-    def charge_model(self):
-        with self.lock:
-            self.check_model()
-            self.steps += 1
-
-    def settle(self, *usage):
-        with self.lock:
-            known = [n for n in usage if type(n) is int and n >= 0]
-            self.tokens += sum(known)
-            self.unknown += int(len(known) != len(usage))
-
-    def settle_summary(self, report):
-        """Aggregate summaries can represent more than one unmetered request."""
-        counts = (report["input_tokens"], report["output_tokens"], report["missing_usage"])
-        if any(type(n) is not int or n < 0 for n in counts):
-            raise ValueError("Expected nonnegative summary usage")
-        with self.lock:
-            self.tokens += counts[0] + counts[1]
-            self.unknown += counts[2]
-
-    def snapshot(self):
-        with self.lock:
-            return dict(tree_steps=self.steps, tree_tool_calls=self.tool_calls,
-                        tree_tokens=self.tokens, missing_usage=self.unknown)
-
-    def check_tool(self):
-        with self.lock:
-            if self.limits and self.tool_calls >= self.limits.tool_calls:
-                raise RunStopped("tree_tool_limit")
-
-    def charge_tool(self):
-        with self.lock:
-            self.check_tool()
-            self.tool_calls += 1

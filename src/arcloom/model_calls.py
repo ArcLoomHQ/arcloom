@@ -1,9 +1,9 @@
 """One physical model request. Settle provider usage before exposing the decision."""
 
 from .contracts import ModelFailure
-from .control import RunStopped, measure_attempt
+from .signals import RunStopped
 from .shared.admission import reserve
-from .shared.attempts import elapsed_ms
+from .shared.attempts import elapsed_ms, measure_attempt
 
 
 def invoke_model(model, context, forward):
