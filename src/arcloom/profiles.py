@@ -3,14 +3,14 @@
 from dataclasses import dataclass, fields
 from typing import Callable, Optional
 
-from .control import ToolAccess, TreeLimits
+from .control.control import ToolAccess, TreeLimits
 from .contracts import ContextBuilder, ContextPolicy, FinishCheck, Limits, Model, RetryPolicy, Tool
 from .host import HostStrategy
 from .loops import AgentLoop
 from .plugins import PluginSelection
 from .runtime import NO_RETRY, Harness
 from .services import Extension, StateStoreFactory, ToolExecutor
-from .trace import TraceEvent
+from .observability.trace import TraceEvent
 
 
 @dataclass(frozen=True)

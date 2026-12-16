@@ -59,7 +59,7 @@ class Quotas(TestCase):
         self.assertEqual(execute(pool.account("a", "u", "2"))[0].status, "quota_cost_limit")
         self.assertEqual(execute(pool.account("a", "v", "1"))[0].status, "completed")
         account = ledger(run=Limit(10, 20, 1, 5)).account("a", "u", "r")
-        with patch("arcloom.control.monotonic", return_value=account.deadline + 1):
+        with patch("arcloom.control.control.monotonic", return_value=account.deadline + 1):
             self.assertEqual(execute(account)[0].status, "timeout")
 
     def test_missing_and_excess_usage(self):

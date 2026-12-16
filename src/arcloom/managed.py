@@ -11,7 +11,7 @@ import re
 from typing import Callable, Iterable, Optional, TYPE_CHECKING, Union
 
 from .contracts import Reply, Task
-from .control import RunStopped
+from .control.control import RunStopped
 from .discovery import load_entry_point
 from .ports import DRIVER_API_VERSION, Call, Driver, Finish, Value, View, Wait
 from .strategies import Stage

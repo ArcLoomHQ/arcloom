@@ -42,11 +42,23 @@ with reserve("model", "demo") as ticket:
     ticket.dispatch()
     ticket.usage(2, 3)
 assert ticket.sent and ticket.tokens == 5
-forbidden = {"arcloom.control", "arcloom.quota", "arcloom.runtime", "arcloom.execution"}
+forbidden = {"arcloom.control.control", "arcloom.control.budget", "arcloom.billing.quota",
+             "arcloom.quota", "arcloom.runtime", "arcloom.execution"}
 assert not forbidden.intersection(sys.modules), forbidden.intersection(sys.modules)
 from arcloom.quota import reserve as connector_reserve
 assert connector_reserve is reserve
-assert "arcloom.control" not in sys.modules
+assert "arcloom.control.control" not in sys.modules
+""")
+
+    def test_old_and_new_billing_paths_are_one_module_in_either_order(self):
+        for order in [("arcloom.admission", "arcloom.billing.admission"),
+                      ("arcloom.billing.admission", "arcloom.admission")]:
+            self.check_fresh(f"""
+from importlib import import_module
+first, second = map(import_module, {order!r})
+assert first is second
+assert first.__spec__.name == "arcloom.billing.admission"
+assert first.reserve is import_module("arcloom.billing").reserve
 """)
 
     def test_event_and_timing_helpers_are_independent_of_execution(self):

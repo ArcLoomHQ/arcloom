@@ -8,7 +8,7 @@ from time import monotonic
 from typing import Optional
 
 from .admission import Ticket, is_amount, reserve as reserve
-from .signals import RunStopped
+from ..control.signals import RunStopped
 
 
 @dataclass(frozen=True)

@@ -22,7 +22,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(events[-1].details["status"], "cancelled")
 
     def test_deadline_before_setup(self):
-        with patch("arcloom.control.monotonic", side_effect=[0, 1]):
+        with patch("arcloom.control.control.monotonic", side_effect=[0, 1]):
             result = Profile("stop", StreamModel()).build().run(Task("id", "test"), control=RunControl(0.1))
         self.assertEqual((result.status, result.steps), ("timeout", 0))
 

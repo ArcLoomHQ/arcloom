@@ -12,7 +12,7 @@ from .contracts import (
     Checkpoint, ContextBuilder, ContextPolicy, Failure, FinishCheck, Limits, Model, RetryPolicy,
     RunResult, Task, Tool,
 )
-from .control import activate, RunControl, RunStopped, ToolAccess, TreeLimits
+from .control.control import activate, RunControl, RunStopped, ToolAccess, TreeLimits
 from .drivers import capabilities_of
 from .execution import Run, ToolRecovery
 from .host import HostStrategy, StrategyFactory, resolve_driver, resolve_services
@@ -21,9 +21,9 @@ from .plugins import PluginSelection, resolve_plugins
 from .services import Extension, StateStoreFactory, ToolExecutor
 from .snapshots import snapshot
 from .strategies import Stage
-from .timing import elapsed_ms
+from .observability.timing import elapsed_ms
 from .tool_calls import valid_arguments as valid_arguments
-from .trace import TraceEvent
+from .observability.trace import TraceEvent
 
 HARNESS_VERSION = "arcloom@12"
 

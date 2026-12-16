@@ -3,11 +3,11 @@
 from dataclasses import replace
 from time import perf_counter
 
-from .admission import reserve
+from .billing.admission import reserve
 from .contracts import ContextOverflow, ContextPlan, ModelFailure, Reply, ToolBatch, ToolCall
 from .hooks import extend
-from .signals import RunStopped
-from .timing import elapsed_ms, measure_attempt
+from .control.signals import RunStopped
+from .observability.timing import elapsed_ms, measure_attempt
 
 
 def route(source, task, attempt, on_fallback):

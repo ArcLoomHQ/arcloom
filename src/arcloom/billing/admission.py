@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 
-from .signals import current_control
+from ..control.signals import current_control
 
 
 def is_amount(value):

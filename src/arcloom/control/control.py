@@ -12,7 +12,7 @@ from typing import Callable, Optional
 # Existing connectors import these names from arcloom.control.
 from .budget import TreeBudget, TreeLimits
 from .signals import RunStopped, activate, current_control
-from .timing import measure_attempt, record_transport
+from ..observability.timing import measure_attempt, record_transport
 
 
 @dataclass(frozen=True)

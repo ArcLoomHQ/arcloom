@@ -9,6 +9,20 @@ from arcloom.ports import Driver, Finish
 
 
 class LayoutCompatibilityTests(unittest.TestCase):
+    def test_control_and_observation_paths_share_live_state(self):
+        from arcloom import RunControl, current_control
+        from arcloom.control.signals import activate
+        from arcloom.control import record_transport
+        from arcloom.observability import measure_attempt
+        from arcloom.timing import record_transport as previous
+
+        signal = RunControl()
+        with activate(signal), measure_attempt() as phases:
+            self.assertIs(current_control(), signal)
+            self.assertIs(record_transport, previous)
+            record_transport("a" * 32, connect_ms=1)
+        self.assertEqual(phases["connect_ms"], 1)
+
     def test_legacy_checkpoint_tags_resolve_to_the_public_types(self):
         self.assertEqual(Stage.__module__, "arcloom.strategies")
         self.assertEqual(ToolLoop.__module__, "arcloom.loops")
