@@ -1,19 +1,9 @@
-"""Request identity and event delivery shared by model and tool attempts."""
+"""Measure elapsed time and isolate transport phase data for each request."""
 
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
 from time import perf_counter
-from typing import Callable
-
-
-@dataclass(frozen=True)
-class AttemptLog:
-    run_id: str
-    step: int
-    emit: Callable
-    durable: bool
 
 
 def elapsed_ms(started: float) -> float:

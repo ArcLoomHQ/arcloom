@@ -49,6 +49,16 @@ assert connector_reserve is reserve
 assert "arcloom.control" not in sys.modules
 """)
 
+    def test_event_and_timing_helpers_are_independent_of_execution(self):
+        self.check_fresh("""
+import sys
+from arcloom.trace import AttemptLog
+from arcloom.timing import elapsed_ms, measure_attempt
+forbidden = {"arcloom.control", "arcloom.execution", "arcloom.runtime", "arcloom.model_calls",
+             "arcloom.tool_calls", "arcloom.quota", "arcloom.admission"}
+assert not forbidden.intersection(sys.modules), forbidden.intersection(sys.modules)
+""")
+
     def test_parts_can_be_imported_without_loading_the_host(self):
         self.check_fresh("""
 import sys

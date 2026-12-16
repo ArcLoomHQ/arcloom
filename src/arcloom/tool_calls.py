@@ -7,7 +7,7 @@ from time import perf_counter
 from .admission import reserve
 from .contracts import Failure, Observation, Tool, ToolCall, ToolFailure, ToolInvocation
 from .control import Delegation, RunStopped
-from .shared.attempts import elapsed_ms
+from .timing import elapsed_ms
 
 
 def valid_arguments(tool: Tool, call: ToolCall) -> bool:

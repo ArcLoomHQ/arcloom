@@ -19,12 +19,12 @@ from .dispatch import Frame, Scheduler, ToolSelections, parallel
 from .host import StrategyFactory
 from .model_calls import build_plan, check_plan, model_action, request_model, route
 from .plugins import RunComponents
-from .shared.attempts import AttemptLog, elapsed_ms
 from .shared.extensions import extend
 from .snapshots import Receipts, snapshot
 from .strategies import ExecutionStrategy, Stage
+from .timing import elapsed_ms
 from .tool_calls import bind_tool, execute_tool, prepare_tool, validated_call
-from .trace import RunTrace, stop_fields
+from .trace import AttemptLog, RunTrace, stop_fields
 
 if TYPE_CHECKING:
     from .runtime import Harness

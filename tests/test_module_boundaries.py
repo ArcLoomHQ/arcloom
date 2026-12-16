@@ -33,10 +33,24 @@ class ModuleBoundaryTests(unittest.TestCase):
 
     def test_transport_hooks_share_the_current_attempt_across_imports(self):
         from arcloom.control import record_transport
-        from arcloom.shared.attempts import measure_attempt
+        from arcloom.timing import measure_attempt
 
         with measure_attempt() as parent:
             with measure_attempt() as child:
                 record_transport("a" * 32, transfer_ms=3)
             record_transport("b" * 32, transfer_ms=4)
         self.assertEqual((parent["transfer_ms"], child["transfer_ms"]), (4, 3))
+
+    def test_transport_failure_restores_the_outer_recording(self):
+        from arcloom import control, timing
+
+        self.assertIs(control.measure_attempt, timing.measure_attempt)
+        self.assertIs(control.record_transport, timing.record_transport)
+        with control.measure_attempt() as outer:
+            with self.assertRaises(ValueError):
+                with timing.measure_attempt() as invalid:
+                    control.record_transport("a" * 32, transfer_ms=-1)
+            timing.record_transport("b" * 32, transfer_ms=5)
+        control.record_transport("c" * 32, transfer_ms=7)
+        self.assertEqual(outer, {"request_id": "b" * 32, "transfer_ms": 5})
+        self.assertNotIn("transfer_ms", invalid)

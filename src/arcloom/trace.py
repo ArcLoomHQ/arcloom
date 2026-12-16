@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import RLock
-from typing import Mapping
+from typing import Callable, Mapping
 
 
 @dataclass(frozen=True)
@@ -14,6 +14,16 @@ class TraceEvent:
     timestamp: str
     kind: str
     details: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class AttemptLog:
+    """Bind an event sender to an identified model or tool attempt."""
+
+    run_id: str
+    step: int
+    emit: Callable
+    durable: bool
 
 
 class RunTrace:
@@ -37,7 +47,6 @@ class RunTrace:
             self.sequence += 1
             self.sink(TraceEvent(self.run_id, task_id, self.sequence,
                                  datetime.now(timezone.utc).isoformat(), kind, details))
-
 
 
 def stop_fields(control, status, root):

@@ -19,9 +19,9 @@ from .host import HostStrategy, StrategyFactory, resolve_driver, resolve_service
 from .loops import AgentLoop, driver_stamp
 from .plugins import PluginSelection, resolve_plugins
 from .services import Extension, StateStoreFactory, ToolExecutor
-from .shared.attempts import elapsed_ms
 from .snapshots import snapshot
 from .strategies import Stage
+from .timing import elapsed_ms
 from .tool_calls import valid_arguments as valid_arguments
 from .trace import TraceEvent
 
