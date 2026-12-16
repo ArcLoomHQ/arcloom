@@ -7,12 +7,12 @@ from hashlib import sha256
 import json
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime, timezone
 from time import perf_counter
 from typing import Callable, Mapping, Optional, Union
 from uuid import uuid4
 
 from . import _adapters
+from .budget import RunBudget
 from .contracts import (
     Action, Checkpoint, ContextBuilder, ContextOverflow, ContextPolicy, Failure, Feedback, FinishCheck,
     HistoryEntry, Limits, Model, ModelFailure,
@@ -29,7 +29,7 @@ from .plugins import PluginSelection, RunComponents, mount_plugins, resolve_plug
 from .snapshots import Receipts, snapshot
 from .services import Extension, StateStoreFactory, ToolExecutor
 from .strategies import ExecutionStrategy, Stage, StrategySelection
-from .trace import TraceEvent
+from .trace import RunTrace, TraceEvent
 
 HARNESS_VERSION = "arcloom@11"
 ToolRecovery = Callable[[Tool, Mapping[str, object]], Optional[Mapping[str, object]]]
@@ -42,17 +42,15 @@ def no_retry(failure: Failure, attempt: int) -> bool:
 NO_RETRY = RetryPolicy("no-retry@1", no_retry)
 
 
-class _Lifetime(ExitStack):
-    def __init__(self, run):
-        super().__init__()
-        self.run = run
+class Lifetime(ExitStack):
+    cleanup_ms = None
 
     def __exit__(self, *exc):
         start = perf_counter()
         try:
             return super().__exit__(*exc)
         finally:
-            self.run._cleanup_ms = elapsed_ms(start)
+            self.cleanup_ms = elapsed_ms(start)
 
 
 class Harness:
@@ -212,11 +210,12 @@ class Harness:
             max_tool_actions=self.limits.tool_actions,
             max_strategy_steps=self.limits.strategy_steps,
         )
+        lifetime = Lifetime()
         try:
             session.control.check()
             if resume is not None:
                 session.emit("run_resumed", previous_run_id=resume.run_id, stage=resume.stage.name)
-            with _Lifetime(session) as lifetime:
+            with lifetime:
                 if self.plugins:
                     session._mount_plugins(lifetime)
                 if driver is not None:
@@ -234,12 +233,12 @@ class Harness:
                         raise RunStopped("failed")
                 session.control.check()
         except RunStopped as stopped:
-            return session.finish(str(stopped))
+            return session.finish(str(stopped), cleanup_ms=lifetime.cleanup_ms)
         except Exception as error:
             session.emit("component_error", code=type(error).__name__)
-            session.emit_end("component_error")
+            session.emit_end("component_error", lifetime.cleanup_ms)
             raise
-        return session.finish(reply.status, reply.text)
+        return session.finish(reply.status, reply.text, cleanup_ms=lifetime.cleanup_ms)
 
 
 class Run:
@@ -264,24 +263,18 @@ class Run:
         self._waiting: Optional[Checkpoint] = None
         self.selections = ToolSelections(self.control.select_tools, resume)
         self.receipts = Receipts(resume.effects if resume else ())
-        self._parent = _parent
-        self._root = _parent._root if _parent else self
+        self.is_root = _parent is None
         self._parallel = _parallel or bool(_parent and _parent._parallel)
         self._lineage = (*(_parent._lineage if _parent else ()), harness.profile)
-        self._tree = _parent._tree if _parent is not None else TreeBudget(harness.tree_limits, resume)
-        self._sequence = 0
+        tree = _parent.budget.tree if _parent else TreeBudget(harness.tree_limits, resume)
+        self.budget = RunBudget(harness.limits, tree, resume)
+        self.trace = RunTrace(harness.trace, self.run_id, self.budget.snapshot if on_checkpoint is not None else None,
+                              _parent.trace if _parent else None)
         self._started = perf_counter()
         self._boundary = 'start'
         self._store = harness.state_store(self.run_id, task)
-        self._steps = self._tool_calls = 0
-        self._tool_actions = 0
-        self._strategy_steps = 0
         if resume is not None:
             self._store.save(resume.state)
-            self._steps = resume.steps
-            self._tool_calls = resume.tool_calls
-            self._tool_actions = resume.tool_actions
-            self._strategy_steps = resume.strategy_steps
         self._components = RunComponents(
             dict(harness.tools), list(harness.extensions), list(harness.finish_checks),
         )
@@ -293,10 +286,9 @@ class Run:
     def _point(self, driver: str, stage: Stage) -> Checkpoint:
         return Checkpoint(
             self.run_id, self._harness.profile, driver, snapshot(self.state), snapshot(stage),
-            self._harness.limits, self._steps, self._tool_calls, self._tool_actions, self._strategy_steps,
-            identity=self._harness._identity(), effects=self.receipts.export(), tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown,
-            scope_key=self._harness.scope_key, tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
-            tool_selections=self.selections.snapshot(),
+            self._harness.limits, identity=self._harness._identity(), effects=self.receipts.export(),
+            scope_key=self._harness.scope_key, tool_selections=self.selections.snapshot(),
+            **self.budget.snapshot(),
         )
 
     def loop_boundary(self, stage: Stage) -> None:
@@ -345,11 +337,9 @@ class Run:
         self._checked = None
         self._boundary = 'strategy'
         self.control.check()
-        if self._strategy_steps >= self._harness.limits.strategy_steps:
-            raise RunStopped("strategy_step_limit")
-        self._strategy_steps += 1
+        dispatch = self.budget.charge_strategy()
         self.emit(
-            "strategy_step", strategy_step=self._strategy_steps, strategy=strategy.name,
+            "strategy_step", strategy_step=dispatch, strategy=strategy.name,
             stage=stage.name, tool_batches=self.frame.capabilities.tool_batches,
         )
         self.control.check()
@@ -399,53 +389,35 @@ class Run:
     def _append_history(self, entry: HistoryEntry) -> None:
         state = self._store.load()
         self._store.save(replace(state, history=state.history + (entry,)))
-        self.emit("state_updated", step=self._steps, entries=len(state.history) + 1)
+        self.emit("state_updated", step=self.budget.steps, entries=len(state.history) + 1)
 
     def emit(self, kind: str, **details: object) -> None:
-        if self._harness.trace is not None:
-            root = self._root
-            if root._on_checkpoint is not None:
-                details["usage"] = dict(
-                    steps=root._steps, tool_calls=root._tool_calls,
-                    tool_actions=root._tool_actions, strategy_steps=root._strategy_steps,
-                    tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
-                    tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown,
-                )
-            if self.frame.path or kind == "strategy_step":
-                details["path"] = list(self.frame.path)
-            with self._tree.lock:
-                self._sequence += 1
-                self._harness.trace(TraceEvent(
-                    self.run_id, self.task.task_id, self._sequence,
-                    datetime.now(timezone.utc).isoformat(), kind, details,
-                ))
+        self.trace.emit(kind, self.task.task_id, self.frame.path, details)
 
-    def emit_end(self, status: str) -> None:
+    def emit_end(self, status: str, cleanup_ms=None) -> None:
         source = self.control.source
         if status == "timeout":
             source = "deadline"
         elif status.endswith("_limit"):
             source = "budget"
         self.emit(
-            "run_finished", cleanup_ms=getattr(self, "_cleanup_ms", None), status=status, stop_reason=self.control.reason or (status if source else None),
+            "run_finished", cleanup_ms=cleanup_ms, status=status, stop_reason=self.control.reason or (status if source else None),
             stop_source=source,
             stop_requested_at=self.control.requested_at, boundary=self._boundary,
-            tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown, effects=list(self.receipts.export()),
-            steps=self._steps, tool_calls=self._tool_calls,
-            strategy_steps=self._strategy_steps, elapsed_ms=elapsed_ms(self._started),
-            tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
+            effects=list(self.receipts.export()), steps=self.budget.steps, tool_calls=self.budget.tool_calls,
+            strategy_steps=self.budget.strategy_steps, elapsed_ms=elapsed_ms(self._started),
+            **self.budget.tree.snapshot(),
             **({"quota": {key: value for key, value in self.control.account.report().items()
-                          if key != "services"}} if self.control.account and self._root is self else {}),
+                          if key != "services"}} if self.control.account and self.is_root else {}),
         )
 
-    def finish(self, status: str, answer: Optional[str] = None) -> RunResult:
-        self.emit_end(status)
+    def finish(self, status: str, answer: Optional[str] = None, *, cleanup_ms=None) -> RunResult:
+        self.emit_end(status, cleanup_ms)
         return RunResult(
-            self.run_id, status, self.state, self._steps, self._tool_calls, answer,
-            strategy_steps=self._strategy_steps, checkpoint=self._waiting,
+            self.run_id, status, self.state, self.budget.steps, self.budget.tool_calls, answer,
+            strategy_steps=self.budget.strategy_steps, checkpoint=self._waiting,
             effects=self.receipts.export(), stop_reason=self.control.reason,
-            tree_tokens=self._tree.tokens, missing_usage=self._tree.unknown,
-            tree_steps=self._tree.steps, tree_tool_calls=self._tree.tool_calls,
+            **self.budget.tree.snapshot(),
         )
 
     def decide(self, *, feedback: Optional[Feedback] = None, include_tools: bool = True) -> Action:
@@ -474,10 +446,7 @@ class Run:
         harness = self._harness
         self._boundary = "model"
         self.control.check()
-        if self._steps >= harness.limits.steps:
-            raise RunStopped("step_limit")
-        step = self._steps + 1
-        self._tree.check_model()
+        step = self.budget.next_model_step()
         if self.control.authorize is not None and not self.control.authorize("model", model.name):
             raise RunStopped("model_forbidden")
         specs = harness.access.visible(tool.spec for tool in self._components.tools.values()) if include_tools else ()
@@ -496,9 +465,7 @@ class Run:
             context_info["budget"] = dict(plan.report)
             summary = plan.report.get("summary_model")
             if summary:
-                with self._tree.lock:
-                    self._tree.tokens += summary["input_tokens"] + summary["output_tokens"]
-                    self._tree.unknown += summary["missing_usage"]
+                self.budget.tree.settle_summary(summary)
         self.control.check()
         if context.messages or context.references:
             context_info.update(messages=len(context.messages), references=len(context.references))
@@ -512,9 +479,8 @@ class Run:
             raise RunStopped("model_forbidden")
         self.control.check()
         with reserve("model", model.name) as ticket, measure_attempt() as transport:
-            self._tree.charge_model()
-            self._steps = step
-            if self._root._on_checkpoint is not None:
+            self.budget.charge_model()
+            if self.trace.usage is not None:
                 self.emit("model_dispatched", model=model.name, step=step)
             try:
                 ticket.dispatch()
@@ -523,17 +489,17 @@ class Run:
 
                 decision = _adapters.invoke_model(model, context, forward)
             except ModelFailure as error:
-                self._tree.settle(None, None)
+                self.budget.tree.settle(None, None)
                 self.emit("model_failed", model=model.name, step=step, code=str(error), elapsed_ms=elapsed_ms(started), **transport)
                 self.control.check()
                 raise RunStopped("model_error") from error
             except BaseException as error:
-                self._tree.settle(None, None)
+                self.budget.tree.settle(None, None)
                 self.emit("model_interrupted", model=model.name, step=step, **transport, code=type(error).__name__,
                           elapsed_ms=elapsed_ms(started))
                 raise
             ticket.usage(decision.input_tokens, decision.output_tokens)
-        self._tree.settle(decision.input_tokens, decision.output_tokens)
+        self.budget.tree.settle(decision.input_tokens, decision.output_tokens)
         try:
             self.control.check()
         except RunStopped as stopped:
@@ -582,9 +548,9 @@ class Run:
         """Run one synchronous child with independent state and an explicit tool scope."""
         self._checked = None
         self.control.check()
-        if self._tree.limits is None or profile.access.allow is None:
+        if self.budget.tree.limits is None or profile.access.allow is None:
             raise ToolFailure("delegation_scope_required")
-        if len(self._lineage) > self._tree.limits.max_depth or profile.name in self._lineage:
+        if len(self._lineage) > self.budget.tree.limits.max_depth or profile.name in self._lineage:
             raise ToolFailure("delegation_depth")
         if self.control.authorize is not None and not self.control.authorize("delegate", (profile, task)):
             raise ToolFailure("delegation_denied")
@@ -597,20 +563,15 @@ class Run:
                   steps=child.steps, tool_calls=child.tool_calls)
         return child
 
-    def _charge_action(self) -> None:
-        if self._tool_actions >= self._harness.limits.tool_actions:
-            raise RunStopped("tool_limit")
-        self._tool_actions += 1
-
     def call_tool(self, call: ToolCall) -> Observation:
         self._checked = None
         self._boundary = 'tool'
         self.control.check()
         if self._recover_tool is None:
-            self._charge_action()
+            self.budget.charge_action()
         observation = self._execute_tool(call)
         observation = _adapters.extend(
-            self._components.extensions, "after_tool", observation, self._steps, self.emit,
+            self._components.extensions, "after_tool", observation, self.budget.steps, self.emit,
         )
         if call.call_id:
             observation = LinkedObservation(observation.tool, observation.result, observation.failure,
@@ -620,13 +581,13 @@ class Run:
 
     def _reject(self, call: ToolCall, failure: Failure) -> Observation:
         if self._recover_tool is not None:
-            self._charge_action()
-        self.emit("tool_rejected", step=self._steps, tool=call.name, code=failure.code)
+            self.budget.charge_action()
+        self.emit("tool_rejected", step=self.budget.steps, tool=call.name, code=failure.code)
         return Observation(call.name, failure=failure)
 
     def _execute_tool(self, call: ToolCall) -> Observation:
         harness = self._harness
-        step = self._steps
+        step = self.budget.steps
         call, rejection = _adapters.prepare_tool(self._components.extensions, call, step, self.emit)
         if rejection is not None:
             return self._reject(call, rejection)
@@ -648,15 +609,15 @@ class Run:
             if result is not None:
                 self.emit("tool_recovered", step=step, tool=call.name, fields=sorted(result))
                 return Observation(call.name, result=dict(result))
-            self._charge_action()
+            self.budget.charge_action()
 
         tool = _adapters.bind_tool(tool, self.delegate)
         for attempt in range(1, harness.limits.tool_attempts + 1):
             self.control.check()
             started = perf_counter()
-            operation = f"{self.run_id}.{self._tool_actions}" if tool.effect in ("write", "idempotent") else None
+            operation = f"{self.run_id}.{self.budget.tool_actions}" if tool.effect in ("write", "idempotent") else None
             invocation = ToolInvocation(self.run_id, step, attempt, operation)
-            self._tree.check_tool()
+            self.budget.tree.check_tool()
             self.emit("tool_started", step=step, tool=call.name, attempt=attempt, fields=sorted(call.arguments))
             invoked = False
             try:
@@ -671,11 +632,11 @@ class Run:
                         self.emit("tool_aborted", step=step, tool=call.name, attempt=attempt, invoked=False,
                                   code="approval_required")
                         return Observation(call.name, failure=Failure("approval_required"))
-                    self._tree.charge_tool()
+                    self.budget.tree.charge_tool()
                     ticket.dispatch()
+                    self.budget.record_tool()
                     invoked = True
-                    self._tool_calls += 1
-                    if self._root._on_checkpoint is not None:
+                    if self.trace.usage is not None:
                         self.emit("tool_dispatched", tool=call.name, step=step, attempt=attempt)
                     receipt = self.receipts.begin(call.name, operation)
                     try:
@@ -745,7 +706,7 @@ class Run:
     def _check_reply(self, state: State, reply: Reply) -> bool:
         for check in self._components.finish_checks:
             feedback = check.check(state, reply)
-            self.emit("finish_checked", step=self._steps, check=check.name, accepted=feedback is None)
+            self.emit("finish_checked", step=self.budget.steps, check=check.name, accepted=feedback is None)
             if feedback is not None:
                 self._append_history(feedback)
                 return False

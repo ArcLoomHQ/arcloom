@@ -247,6 +247,20 @@ class TreeBudget:
             self.tokens += sum(known)
             self.unknown += int(len(known) != len(usage))
 
+    def settle_summary(self, report):
+        """Aggregate summaries can represent more than one unmetered request."""
+        counts = (report["input_tokens"], report["output_tokens"], report["missing_usage"])
+        if any(type(n) is not int or n < 0 for n in counts):
+            raise ValueError("Expected nonnegative summary usage")
+        with self.lock:
+            self.tokens += counts[0] + counts[1]
+            self.unknown += counts[2]
+
+    def snapshot(self):
+        with self.lock:
+            return dict(tree_steps=self.steps, tree_tool_calls=self.tool_calls,
+                        tree_tokens=self.tokens, missing_usage=self.unknown)
+
     def check_tool(self):
         with self.lock:
             if self.limits and self.tool_calls >= self.limits.tool_calls:
