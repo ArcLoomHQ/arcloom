@@ -4,7 +4,7 @@
 
 运行 Python Agent 的标准库内核。它把模型、工具、执行策略和单次运行状态分开，统一记录预算与轨迹。
 
-**Python 3.9+** · [版本 0.1.18](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.19](pyproject.toml) · [源码](src/) · [组件目录](https://github.com/ArcLoomHQ) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -134,8 +134,8 @@ assert events[-1].run_id == result.run_id
 `Context.messages` 接受历史轮次中的 `Message("user", text)` 和 `Message("assistant", text)`。`Context.references` 可携带结构化的摘要、偏好或固定版本引用。两者默认为空，当前任务的工具观察与纠正反馈仍在 `history`。应用可用 `before_model` 传入这些数据，`context_built` 只记录数量。
 
 - `Harness.run(Task)` 返回 `RunResult`。模型和工具通过 [contracts.py](src/arcloom/contracts.py) 交换动作与观察。运行上限和预期失败有明确状态，意外组件异常记录后向调用方传播。
-- 用 [Profile](src/arcloom/profiles.py) 选择[执行策略](src/arcloom/strategies.py)或[循环](src/arcloom/loops.py)，按需注入模型、工具、存储与执行器。自定义工作流通过 `Run` 计数并发出事件，由调用方选择写入方式。
-- 外部包在 `arcloom.plugins` 导出 [Plugin](src/arcloom/plugins.py) 实例，以带主版本的服务键声明依赖。装配时登记 `on_close` 清理资源。应用可在 `arcloom.profiles` 导出 Profile 或无参工厂。
+- 用 [Profile](src/arcloom/profiles.py) 选择[执行策略](src/arcloom/drivers/strategies.py)或[循环](src/arcloom/drivers/loops.py)，按需注入模型、工具、存储与执行器。自定义工作流通过 `Run` 计数并发出事件，由调用方选择写入方式。
+- 外部包在 `arcloom.plugins` 导出 [Plugin](src/arcloom/extensions/plugins.py) 实例，以带主版本的服务键声明依赖。装配时登记 `on_close` 清理资源。应用可在 `arcloom.profiles` 导出 Profile 或无参工厂。
 - 用 `python -m unittest discover -s tests -v` 检查公共行为。扩展各自在独立仓库构建、安装及测试。
 
 ### 执行边界（0.1.6）
@@ -195,7 +195,7 @@ class Ordered:
 
 ### 从 0.1.13 升级 · 只接收数据的驱动
 
-原有 `step(run, stage)` 仍可用。只需决定下一步的同步驱动可改写成 `advance(view)`，由 [Managed](src/arcloom/managed.py) 负责服务调用、等待与交付。下面把快速开始中的去空格操作交给一个宿主服务。
+原有 `step(run, stage)` 仍可用。只需决定下一步的同步驱动可改写成 `advance(view)`，由 [Managed](src/arcloom/drivers/managed.py) 负责服务调用、等待与交付。下面把快速开始中的去空格操作交给一个宿主服务。
 
 ```python
 from arcloom import Managed, Profile, RunControl
@@ -227,7 +227,7 @@ hello 2 0 0
 
 第一次调度发出 `Call`，第二次收到 `Value` 并提出 `Finish`。未授权会得到 `service_denied`。服务内部使用 `run.decide()`、`run.call_tool(...)` 时还要单独授权模型或工具，并照常计数。服务授权会多次复查，应保持无副作用。`deliver(run, view, answer)` 必须明确返回 `True`，否则以 `delivery_denied` 停止。配置的结束检查仍会执行。
 
-- [驱动契约](src/arcloom/ports.py) 的 API 主版本是 1。可把模块中的 `Driver` 实例登记为 `[project.entry-points."arcloom.drivers"]` 下的 `trim = "my_package:driver"`，宿主可用 `Managed("trim", ...)` 选择已审核的入口。旧的 `arcloom.strategies` 仍提供完整策略。
+- [驱动契约](src/arcloom/drivers/ports.py) 的 API 主版本是 1。可把模块中的 `Driver` 实例登记为 `[project.entry-points."arcloom.drivers"]` 下的 `trim = "my_package:driver"`，宿主可用 `Managed("trim", ...)` 选择已审核的入口。旧的 `arcloom.strategies` 仍提供完整策略。
 - `View` 含 `request`、`phase`、`previous` 和 `signal`。默认请求为 `task.request`，可用 `project(task) -> str` 缩减。结果会进入检查点，敏感正文优先换成版本引用。每次 `advance` 使用空的 Python 上下文，无法从宿主继承 `current_control()`。同进程包仍能执行 Python 代码，只安装受信实现。
 - 使用 `Wait(signal, then)` 时，驱动声明 `signals`，宿主提供 `allowed_signals` 和 `verify(run, origin, previous, signal)`。恢复需授权 `resume`。宿主要用可信记录核验原等待运行、任务与版本，只有核验通过的信号名会出现在唤醒那一步。匹配失败见 [恢复测试](tests/test_managed_resume.py)。
 - `scope` 来自宿主确认的身份范围，`policy` 标记宿主规则版本。更改投影或核验逻辑时更新 `policy`，更改服务或驱动时更新各自版本。绑定摘要用于检查恢复兼容性，检查点仍需保存在可信存储中。参阅[授权与上下文测试](tests/test_managed.py)。
@@ -309,8 +309,8 @@ print([host.run(Task(key, "count")).answer for key in ("a", "b")])
 
 两次都从 1 开始，输出 `['1', '1']`。改成 `strategy=Counter()` 将共享同一个实例，输出 `['1', '2']`。
 
-- **执行与预算。** [`Run`](src/arcloom/execution.py)协调策略与交付。每个根任务独占一个控制对象直到清理结束，重叠使用会在装配前抛出 `ValueError`。委派共享根信号和树预算。[局部计数](src/arcloom/budget.py)、[整树用量](src/arcloom/budget.py)与计费窗口各自维护。[Trace 接收方](src/arcloom/trace.py)同步执行，使用独立于预算的锁。慢回调仍会延迟事件交付。
-- **工具选择。** [子策略按路径保存选择](src/arcloom/dispatch.py)，相同子步骤沿用相同 `slot`。模型请求后的工具选择与最终授权分别核对。无模型的直接调用仍须配置 `ToolAccess` 和适用的 `authorize`。实际模型请求与工具重试见 [model_calls.py](src/arcloom/model_calls.py) 和 [tool_calls.py](src/arcloom/tool_calls.py)。
+- **执行与预算。** [`Run`](src/arcloom/execution/run.py)协调策略与交付。每个根任务独占一个控制对象直到清理结束，重叠使用会在装配前抛出 `ValueError`。委派共享根信号和树预算。[局部计数](src/arcloom/control/budget.py)、[整树用量](src/arcloom/control/budget.py)与计费窗口各自维护。[Trace 接收方](src/arcloom/observability/trace.py)同步执行，使用独立于预算的锁。慢回调仍会延迟事件交付。
+- **工具选择。** [子策略按路径保存选择](src/arcloom/execution/dispatch.py)，相同子步骤沿用相同 `slot`。模型请求后的工具选择与最终授权分别核对。无模型的直接调用仍须配置 `ToolAccess` 和适用的 `authorize`。实际模型请求与工具重试见 [model_calls.py](src/arcloom/calls/model_calls.py) 和 [tool_calls.py](src/arcloom/calls/tool_calls.py)。
 - **恢复。** 配套使用 `arcloom-durable 0.1.6`。未配置选择器的版本 2 检查点保留旧编码。带 `tool_selections` 的检查点要求新内核和当前选择器，空集合仍表示没有工具。已发生模型调用但缺少原选择记录的旧任务，若启用选择器会被拒绝。需在原环境收尾，或由宿主确认副作用后重新发起。不能删除限制字段降级。检查点中的自定义数据必须支持独立复制，持久化时还需支持相应编解码器。
 - **插件。** 在 `setup` 内取得已声明服务，登记清理。原先延迟调用 `require` 的插件仍可在本次运行和清理期间使用它。全部清理完成后，再查询会抛出 `RuntimeError`。已发放句柄的关闭由提供方负责。
 
@@ -321,10 +321,10 @@ print([host.run(Task(key, "count")).answer for key in ("a", "b")])
 | 想改变的行为 | 从哪里读起 |
 | --- | --- |
 | 选择组件、验证恢复条件、清理根任务 | [runtime.py](src/arcloom/runtime.py) 中的 `Harness` |
-| 让一次执行调用模型或工具 | [execution.py](src/arcloom/execution.py) 中的 `Run`，再沿 [model_calls.py](src/arcloom/model_calls.py) 或 [tool_calls.py](src/arcloom/tool_calls.py) 查看调用顺序 |
-| 控制嵌套步骤、等待与暂停 | [dispatch.py](src/arcloom/dispatch.py) 中的 `Frame`、`ToolSelections` 和 `Scheduler` |
-| 复用一次交付检查结果 | [delivery.py](src/arcloom/delivery.py) 中的 `Delivery` |
-| 区分取消、计数和传输计时 | [control.py](src/arcloom/control.py)、[budget.py](src/arcloom/budget.py) 和 [timing.py](src/arcloom/timing.py) |
+| 让一次执行调用模型或工具 | [execution/run.py](src/arcloom/execution/run.py) 中的 `Run`，再沿 [model_calls.py](src/arcloom/calls/model_calls.py) 或 [tool_calls.py](src/arcloom/calls/tool_calls.py) 查看调用顺序 |
+| 控制嵌套步骤、等待与暂停 | [dispatch.py](src/arcloom/execution/dispatch.py) 中的 `Frame`、`ToolSelections` 和 `Scheduler` |
+| 复用一次交付检查结果 | [delivery.py](src/arcloom/execution/delivery.py) 中的 `Delivery` |
+| 区分取消、计数和传输计时 | [control.py](src/arcloom/control/control.py)、[budget.py](src/arcloom/control/budget.py) 和 [timing.py](src/arcloom/observability/timing.py) |
 
 每个文件围绕一种需要一起修改的行为组织。新增供应商时，优先在适配器中实现。修改底层机制时，用[导入测试](tests/test_imports.py)确认单独导入它不会加载宿主。
 
@@ -338,12 +338,34 @@ print([host.run(Task(key, "count")).answer for key in ("a", "b")])
 
 | 旧内部路径 | 当前实现和依赖方向 |
 | --- | --- |
-| `shared.admission` | [admission.py](src/arcloom/admission.py) 从 [signals.py](src/arcloom/signals.py) 读取活动信号。预留协议可单独使用，内置账本 `quota` 依赖这份协议。 |
-| `shared.attempts.AttemptLog` | [trace.py](src/arcloom/trace.py) 维护单次尝试的事件信息。 |
-| `shared.attempts` 的 `elapsed_ms`、`measure_attempt`、`record_transport` | [timing.py](src/arcloom/timing.py) 管理耗时和传输阶段记录。旧的 `control.measure_attempt` 和 `control.record_transport` 继续可用。 |
-| `shared.extensions.extend` | [hooks.py](src/arcloom/hooks.py) 按登记顺序执行钩子。工具请求被拒绝时，`prepare_tool` 返回最后一次成功改写的调用和拒绝原因。 |
+| `shared.admission` | [admission.py](src/arcloom/billing/admission.py) 从 [signals.py](src/arcloom/control/signals.py) 读取活动信号。预留协议可单独使用，内置账本 `quota` 依赖这份协议。 |
+| `shared.attempts.AttemptLog` | [trace.py](src/arcloom/observability/trace.py) 维护单次尝试的事件信息。 |
+| `shared.attempts` 的 `elapsed_ms`、`measure_attempt`、`record_transport` | [timing.py](src/arcloom/observability/timing.py) 管理耗时和传输阶段记录。旧的 `control.measure_attempt` 和 `control.record_transport` 继续可用。 |
+| `shared.extensions.extend` | [hooks.py](src/arcloom/extensions/hooks.py) 按登记顺序执行钩子。工具请求被拒绝时，`prepare_tool` 返回最后一次成功改写的调用和拒绝原因。 |
 
 新增能力时，先确认谁定义规则、谁持有状态、谁验证失败路径。两个调用方复用一条规则时，直接调用负责这条规则的模块。只有一组职责清楚、需要独立维护的模块才建立子包。用[独立导入测试](tests/test_imports.py)核对底层能力不会带入宿主和账本，用[钩子测试](tests/test_hooks.py)检查顺序与提前停止。
+
+### 从 0.1.18 升级 · 七个能力子包
+
+根目录保留包入口、`Harness`、宿主默认值、`Profile`、数据契约和服务契约。其余代码按共同维护的行为分组。子包的 `__init__.py` 声明按需加载的入口。导入一个契约不会主动装配其余驱动或读取外部服务。
+
+| 子包 | 负责的变化与建议入口 | 依赖边界 |
+| --- | --- | --- |
+| [execution](src/arcloom/execution/) | `Run`、`Scheduler`、`Delivery`，单次执行、阶段推进、快照和答复检查 | 通过已装配的组件执行，不能发明领域规则或反向装配宿主 |
+| [drivers](src/arcloom/drivers/) | `Stage`、`ToolLoop`、`Managed`、`Driver`，策略、驱动声明和受管调用 | 按运行契约推进，所需服务由宿主授权 |
+| [calls](src/arcloom/calls/) | `request_model`、`execute_tool`，每次请求、尝试、重试与用量 | 调用准入、钩子和计时接口，供应商实现仍在独立包 |
+| [control](src/arcloom/control/) | `RunControl`、`TreeLimits`，信号、操作许可和运行预算 | 可读取计时数据，不负责创建账本或业务授权规则 |
+| [billing](src/arcloom/billing/) | `reserve`、`Ledger`，预留与结算 | 只从信号取得活动账户，基础预留路径可独立于账本导入 |
+| [extensions](src/arcloom/extensions/) | `Plugin`、`PluginContext`、`Catalog`，发现、装配、钩子和工具目录 | 依赖数据与服务契约，不能反向启动运行循环 |
+| [observability](src/arcloom/observability/) | `TraceEvent`、`record_transport`，事件、尝试信息和耗时 | 独立记录和投递，不做调用批准及预算决策 |
+
+应用可继续调用 `from arcloom import Profile, Stage` 和 `Profile.build().run(Task)`。新代码也可以使用 `from arcloom.drivers import Stage, ToolLoop`、`from arcloom.extensions import Plugin` 或 `from arcloom.billing import reserve`。入口组 `arcloom.plugins`、`arcloom.strategies` 和 `arcloom.drivers` 的名称保持不变。
+
+[包入口](src/arcloom/__init__.py)为 19 个旧模块名提供兼容映射。导入包时会在 Python 的 `sys.meta_path` 末尾登记一个查找器。它只匹配本包原有的直属模块，返回同一个实现对象。`arcloom.control`、`arcloom.execution` 和 `arcloom.drivers` 则由同名子包提供入口。新旧路径的信号、类、钩子和计时记录不会各建一份。`Stage`、默认循环、受管驱动和可登记的数据类型保留原有持久化名称。[兼容性测试](tests/test_layout_compatibility.py)
+
+**升级时使用干净的构建目录。** 旧工作区若有 `build/lib`，先备份到构建目录之外再安装。核对 `python -m pip show -f arcloom`，应看到 `arcloom/drivers/strategies.py`、`arcloom/execution/run.py`，不应再有平铺的 `arcloom/strategies.py` 和 `arcloom/execution.py`。旧文件会遮蔽兼容入口。保留旧环境以便回退，在新环境重新生成装配锁。宿主事件标记仍为 `arcloom@12`，插件 API 仍为 1。
+
+**新增模块。** 优先扩展上表已有能力。每个子包保持单一主题，跨包只调用公开接口。新增目录前先说明调用方、允许的依赖和独立测试，避免空目录、按类建包和无关转发层。通常只需要包、子包和模块这两到三层。通过[独立导入测试](tests/test_imports.py)分别检查根入口、子包和新旧模块路径。
 
 ## 测试与验证
 
